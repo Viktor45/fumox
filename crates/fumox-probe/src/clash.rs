@@ -110,10 +110,20 @@ pub fn required_field_problem(entry: &ProxyEntry) -> Option<&'static str> {
 /// through the tunnel, so the generator drops them before the mapping runs
 /// (see [`proxy_to_value`]) instead of tunnel-testing with verification
 /// off behind the operator's back.
+///
+/// `secret` is the controller secret the kernel runs with. meow-rs v0.30.0
+/// refuses a reload that adds, changes or removes the YAML secret ("changing
+/// the controller secret requires a restart"), so the reload document has to
+/// repeat the secret the kernel already has — the probe knows it, it
+/// authenticates with it against the very same controller. An empty secret
+/// is left out of the document: the kernel's own secret is empty then (an
+/// unauthenticated controller, or a kernel started with `--secret`), and
+/// the two compare equal.
 pub fn generate(
     rows: &[BatchRow],
     ipv6: bool,
     speed: &SpeedPlan,
+    secret: &str,
 ) -> serde_norway::Result<GeneratedBatch> {
     let mut included = Vec::new();
     let mut proxies = Vec::new();
@@ -151,6 +161,13 @@ pub fn generate(
     // made `ipv6` effective end-to-end, so an omitted key is a real
     // behavioural choice (IPv4-only) that `[meow].ipv6` should own
     root.insert(Value::String("ipv6".into()), Value::Bool(ipv6));
+    // The controller secret, repeated verbatim: the kernel refuses a
+    // reload that changes it (meow-rs v0.30.0), so a document without the
+    // key would be read as "the secret is gone" and the whole batch would
+    // be refused
+    if !secret.is_empty() {
+        root.insert(Value::String("secret".into()), Value::String(secret.into()));
+    }
     root.insert(Value::String("proxies".into()), Value::Sequence(proxies));
     // IN-PORT rules are hot-reloadable, unlike `listeners:` (a startup
     // snapshot in meow-rs v0.29.0). Each pre-started measurement lane is
@@ -389,7 +406,9 @@ mod tests {
             ),
         ];
 
-        let yaml = generate(&rows, false, &SpeedPlan::empty()).unwrap().yaml;
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxies = parsed["proxies"].as_sequence().unwrap();
         assert_eq!(proxies.len(), 6);
@@ -435,6 +454,33 @@ mod tests {
         assert_eq!(parsed["socks-port"].as_u64(), Some(0));
     }
 
+    /// The reload document repeats the controller secret: meow-rs v0.30.0
+    /// refuses a reload that adds, changes or removes the YAML secret, so a
+    /// document without the key would be read as "the secret is gone" and
+    /// the whole batch would be refused.
+    #[test]
+    fn the_generated_config_repeats_the_controller_secret() {
+        let rows = vec![record(1, entry(Scheme::Vless, "uuid-1", &[]))];
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "s3cr3t")
+            .unwrap()
+            .yaml;
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["secret"].as_str(), Some("s3cr3t"));
+    }
+
+    /// An unauthenticated controller (an empty secret) must not grow a
+    /// `secret` key: the kernel's own secret is empty then, and the two
+    /// have to compare equal for the reload to be accepted.
+    #[test]
+    fn an_empty_controller_secret_is_left_out_of_the_document() {
+        let rows = vec![record(1, entry(Scheme::Vless, "uuid-1", &[]))];
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert!(parsed.get("secret").is_none(), "{yaml}");
+    }
+
     #[test]
     fn unsupported_schemes_are_skipped() {
         // The core mapping decides: a scheme it cannot express yields no
@@ -446,7 +492,7 @@ mod tests {
         assert!(!fumox_core::formats::clash::is_supported(Scheme::Naive));
 
         let rows = vec![record(9, entry(Scheme::Tuic, "c", &[]))];
-        let generated = generate(&rows, false, &SpeedPlan::empty()).unwrap();
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
         let yaml = generated.yaml;
         let included = generated.included;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
@@ -514,7 +560,7 @@ mod tests {
             pinned(1, entry(Scheme::AnyTls, "pw", &[])),
             record(2, entry(Scheme::Snell, "psk", &[])),
         ];
-        let generated = generate(&rows, false, &SpeedPlan::empty()).unwrap();
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
         let yaml = generated.yaml;
         let included = generated.included;
         assert_eq!(included, vec![1, 2]);
@@ -562,7 +608,9 @@ mod tests {
             ),
             record(5, entry(Scheme::Trojan, "pass", &[("allow_insecure", "1")])),
         ];
-        let yaml = generate(&rows, false, &SpeedPlan::empty()).unwrap().yaml;
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxies = parsed["proxies"].as_sequence().unwrap();
 
@@ -593,7 +641,7 @@ mod tests {
             ),
         )];
 
-        let generated = generate(&rows, false, &SpeedPlan::empty()).unwrap();
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
         let yaml = generated.yaml;
         let included = generated.included;
         assert_eq!(included, vec![1]);
@@ -610,7 +658,9 @@ mod tests {
             1,
             entry(Scheme::Trojan, "pass", &[("sni", "t.example.com")]),
         )];
-        let yaml = generate(&rows, false, &SpeedPlan::empty()).unwrap().yaml;
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxy = &parsed["proxies"].as_sequence().unwrap()[0];
         assert_eq!(proxy["server"].as_str(), Some("h.example.com"));
@@ -626,7 +676,9 @@ mod tests {
             pinned(2, entry(Scheme::Trojan, "pw", &[])),
         ];
 
-        let yaml = generate(&rows, false, &SpeedPlan::empty()).unwrap().yaml;
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxies = parsed["proxies"].as_sequence().unwrap();
         assert_eq!(proxies[0]["server"].as_str(), Some("203.0.113.10"));
@@ -647,7 +699,7 @@ mod tests {
             pinned(4, entry(Scheme::Hysteria2, "pw", &[])),
         ];
 
-        let generated = generate(&rows, false, &SpeedPlan::empty()).unwrap();
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
         let yaml = generated.yaml;
         let included = generated.included;
         assert_eq!(included, vec![1, 2, 3, 4]);
@@ -725,8 +777,10 @@ mod tests {
             .map(|(i, (scheme, params, _))| pinned(i as i64 + 1, entry(*scheme, "c", params)))
             .collect();
 
-        let plain = generate(&plain, false, &SpeedPlan::empty()).unwrap().yaml;
-        let pinned = generate(&pinned_rows, false, &SpeedPlan::empty())
+        let plain = generate(&plain, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
+        let pinned = generate(&pinned_rows, false, &SpeedPlan::empty(), "")
             .unwrap()
             .yaml;
         let plain: serde_norway::Value = serde_norway::from_str(&plain).unwrap();
@@ -789,8 +843,10 @@ mod tests {
             ),
         ];
 
-        let plain = generate(&plain, false, &SpeedPlan::empty()).unwrap().yaml;
-        let pinned = generate(&pinned_rows, false, &SpeedPlan::empty())
+        let plain = generate(&plain, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
+        let pinned = generate(&pinned_rows, false, &SpeedPlan::empty(), "")
             .unwrap()
             .yaml;
         let plain: serde_norway::Value = serde_norway::from_str(&plain).unwrap();
@@ -818,7 +874,9 @@ mod tests {
         ip_entry.host = "203.0.113.10".into();
         let rows = vec![pinned(1, ip_entry)];
 
-        let yaml = generate(&rows, false, &SpeedPlan::empty()).unwrap().yaml;
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxy = &parsed["proxies"].as_sequence().unwrap()[0];
         assert_eq!(proxy["server"].as_str(), Some("203.0.113.10"));
@@ -846,7 +904,9 @@ mod tests {
             ),
         ];
 
-        let yaml = generate(&rows, false, &SpeedPlan::empty()).unwrap().yaml;
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxies = parsed["proxies"].as_sequence().unwrap();
         for (index, proxy) in proxies.iter().enumerate().take(3) {
@@ -880,8 +940,10 @@ mod tests {
     fn ipv6_flag_is_rendered_explicitly() {
         let rows = vec![record(7, entry(Scheme::Vless, "uuid-7", &[]))];
 
-        let off = generate(&rows, false, &SpeedPlan::empty()).unwrap().yaml;
-        let on = generate(&rows, true, &SpeedPlan::empty()).unwrap().yaml;
+        let off = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
+        let on = generate(&rows, true, &SpeedPlan::empty(), "").unwrap().yaml;
         let off: serde_norway::Value = serde_norway::from_str(&off).unwrap();
         let on: serde_norway::Value = serde_norway::from_str(&on).unwrap();
 
@@ -947,7 +1009,7 @@ mod tests {
             ports: vec![41001, 41002],
         };
 
-        let generated = generate(&rows, false, &plan).unwrap();
+        let generated = generate(&rows, false, &plan, "").unwrap();
         // Lane order follows the batch order of the included rows: 1 and 2
         // fit under the cap, 3 stays due but lane-less, 4 is not even in
         // the config
@@ -969,7 +1031,7 @@ mod tests {
     #[test]
     fn an_empty_speed_plan_renders_no_pin_rules() {
         let rows = vec![record(1, entry(Scheme::Vless, "uuid-1", &[]))];
-        let generated = generate(&rows, false, &SpeedPlan::empty()).unwrap();
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
         assert!(generated.speed_lanes.is_empty());
         let parsed: serde_norway::Value = serde_norway::from_str(&generated.yaml).unwrap();
         assert_eq!(parsed["rules"][0].as_str(), Some("MATCH,DIRECT"));

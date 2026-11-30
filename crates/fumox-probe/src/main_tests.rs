@@ -994,7 +994,7 @@ fn mixed_batch_writes_exactly_the_supported_proxy() {
     ];
 
     let records = engine_records(&rows, &std::collections::HashMap::new());
-    let generated = clash::generate(&records, false, &clash::SpeedPlan::empty()).unwrap();
+    let generated = clash::generate(&records, false, &clash::SpeedPlan::empty(), "").unwrap();
     let yaml = generated.yaml;
     let included = generated.included;
     let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
@@ -1252,6 +1252,147 @@ async fn t2_cycle_distinguishes_bad_credential_from_live_proxy() {
         .await
         .unwrap();
     assert!(stamp.is_some());
+}
+
+/// meow-rs v0.30.0 refuses a reload that adds, changes or removes the
+/// YAML secret ("changing the controller secret requires a restart"), and
+/// such a refusal aborts the whole T2 batch: no proxy ever gets a tunnel
+/// verdict. The generated config repeats the secret the kernel runs with,
+/// so the reload goes through and the batch is checked.
+#[tokio::test]
+async fn a_reload_that_keeps_the_controller_secret_is_accepted() {
+    let (_dir, pool) = temp_pool().await;
+    let id = seed_proxy(&pool, "vless", "127.0.0.1", 443, "ready").await;
+
+    // The mock kernel enforces the v0.30.0 gate the way meow-rs does: the
+    // secret of the candidate document has to equal the live one
+    let live_secret = "s3cr3t".to_string();
+    let app = Router::new()
+        .route(
+            "/version",
+            get(|| async { Json(serde_json::json!({"version":"mock"})) }),
+        )
+        .route(
+            "/configs",
+            put(move |Json(body): Json<serde_json::Value>| {
+                let live_secret = live_secret.clone();
+                async move {
+                    let path = body["path"].as_str().unwrap_or_default().to_string();
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"message":"unreadable config"})),
+                        );
+                    };
+                    let candidate: serde_norway::Value = serde_norway::from_str(&text).unwrap();
+                    let secret = candidate
+                        .get("secret")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default();
+                    if secret != live_secret {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "message":"changing the controller secret requires a restart"
+                            })),
+                        );
+                    }
+                    (axum::http::StatusCode::OK, Json(serde_json::json!({})))
+                }
+            }),
+        )
+        .route(
+            "/proxies/{name}/delay",
+            get(|| async { Json(serde_json::json!({"delay": 42})) }),
+        );
+    let meow_addr = spawn_mock(app).await;
+
+    let (_dir, mut config) = test_config_with_dir(3, &meow_addr);
+    config.meow.api_token = "s3cr3t".into();
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    run_cycle(ctx).await.unwrap();
+
+    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        row.fail_count, 0,
+        "the refused reload would abort the batch and charge the proxy"
+    );
+    assert_eq!(
+        row.latency_ms,
+        Some(42),
+        "the tunnel check of the batch must have run"
+    );
+}
+
+/// A kernel whose own YAML secret is not the probe's token — meow-rs
+/// started with `--secret` keeps the key out of the YAML — refuses the
+/// document that repeats the token and accepts the one without it. The
+/// probe falls back to the second, so the batch is checked anyway.
+#[tokio::test]
+async fn a_kernel_without_a_yaml_secret_is_served_by_the_document_without_one() {
+    let (_dir, pool) = temp_pool().await;
+    let id = seed_proxy(&pool, "vless", "127.0.0.1", 443, "ready").await;
+
+    // The mock kernel runs on an empty YAML secret, the way a kernel
+    // started with `--secret` does
+    let app = Router::new()
+        .route(
+            "/version",
+            get(|| async { Json(serde_json::json!({"version":"mock"})) }),
+        )
+        .route(
+            "/configs",
+            put(|Json(body): Json<serde_json::Value>| async move {
+                let path = body["path"].as_str().unwrap_or_default().to_string();
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"message":"unreadable config"})),
+                    );
+                };
+                let candidate: serde_norway::Value = serde_norway::from_str(&text).unwrap();
+                if candidate.get("secret").is_some() {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "message":"changing the controller secret requires a restart"
+                        })),
+                    );
+                }
+                (axum::http::StatusCode::OK, Json(serde_json::json!({})))
+            }),
+        )
+        .route(
+            "/proxies/{name}/delay",
+            get(|| async { Json(serde_json::json!({"delay": 42})) }),
+        );
+    let meow_addr = spawn_mock(app).await;
+
+    let (_dir, mut config) = test_config_with_dir(3, &meow_addr);
+    config.meow.api_token = "s3cr3t".into();
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    run_cycle(ctx).await.unwrap();
+
+    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        row.fail_count, 0,
+        "the refused reload would abort the batch and charge the proxy"
+    );
+    assert_eq!(
+        row.latency_ms,
+        Some(42),
+        "the tunnel check of the batch must have run"
+    );
 }
 
 /// A batch in which every tunnel failed is a verdict about the test
@@ -2062,6 +2203,44 @@ async fn the_meow_config_is_renamed_into_place_inside_its_directory() {
         directory_names(dir.path()),
         vec!["meow.yaml".to_string()],
         "the temporary file of the second write must not stay behind"
+    );
+}
+
+/// The generated config repeats the controller secret: meow-rs v0.30.0
+/// refuses a reload that adds, changes or removes the YAML secret, and the
+/// refusal aborts the whole T2 batch ("changing the controller secret
+/// requires a restart"), so no tunnel check would ever run.
+#[tokio::test]
+async fn the_written_meow_config_carries_the_controller_secret() {
+    let (_pool_dir, pool) = temp_pool().await;
+    let (dir, mut config) = test_config_with_dir(3, "127.0.0.1:1");
+    config.meow.api_token = "s3cr3t".into();
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let rows = vec![row_from_entry(1, entry(Scheme::Vless, "uuid-1", &[]))];
+    prepare_engine_config(
+        &ctx,
+        &rows,
+        &std::collections::HashMap::new(),
+        TunnelLane::T2 {
+            fail_limit: 3,
+            min_secs: 900,
+            spread_secs: 0,
+        },
+    )
+    .await
+    .expect("the engine config is prepared");
+
+    let written = std::fs::read_to_string(dir.path().join("probe-test.yaml")).unwrap();
+    let parsed: serde_norway::Value = serde_norway::from_str(&written).unwrap();
+    assert_eq!(
+        parsed["secret"].as_str(),
+        Some("s3cr3t"),
+        "the reload document must repeat the secret the kernel runs with"
     );
 }
 

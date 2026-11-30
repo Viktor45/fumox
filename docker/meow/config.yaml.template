@@ -18,6 +18,15 @@
 # `IN-PORT,<port>,fumox-{id}` rule in the generated config. No fixed ports
 # to keep in sync with app.toml, no port collisions between restarts.
 #
+# The `secret:` below is not hot-swappable either: since meow-rs v0.30.0 a
+# `PUT /configs` that adds, changes or removes it is refused with
+# "changing the controller secret requires a restart". The generated config
+# therefore repeats the very same secret, and the secret stays up across
+# every probe-driven reload. Do not rotate FUMOX_MEOW__API_TOKEN without
+# restarting the kernel: the probe and the kernel must agree on it.
+# (A kernel started with meow-rs' own `--secret` flag keeps the key out of
+# its YAML; the probe notices the refusal and reloads without the key.)
+#
 # 16 is the maximum `[network].speed_concurrency` the config validator
 # allows, so the probe always has enough lanes. Unused listeners cost one
 # idle socket each and no memory per connection.

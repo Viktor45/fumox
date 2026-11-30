@@ -585,7 +585,11 @@ api_addr = "127.0.0.1:9090"
 # rewrite the proxy kernel's config, so port 9090 must not be published.
 # A non-empty value makes meow-rs answer 401 to a request without an
 # "Authorization: Bearer <token>" header; the probe sends that header on
-# every call
+# every call.
+# The same value is the meow-rs YAML secret: the probe repeats it in the
+# generated config, because meow-rs v0.30.0 refuses a reload that changes
+# the secret. The kernel must run with the very same value, or every T2
+# batch is refused.
 api_token = ""
 # Путь к конфигу meow-rs, без диапазона: /shared/meow.yaml в типовом
 # docker-compose, подмените, когда раскладка томов иная.

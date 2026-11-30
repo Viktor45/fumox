@@ -200,6 +200,19 @@ fn is_tunnel_verdict(status: u16, message: &str) -> bool {
 /// read into memory.
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Whether a reload was refused because the document's controller secret
+/// is not the one the kernel runs with.
+///
+/// meow-rs v0.30.0 compares the YAML secret of the candidate document
+/// with the live one and refuses the reload when they differ ("changing
+/// the controller secret requires a restart"): the secret can only change
+/// on a restart. The API cannot report the live secret (`GET /configs`
+/// does not carry it), so the probe has to find out the only way it can
+/// — by being told no.
+pub fn is_secret_mismatch(error: &str) -> bool {
+    error.contains("changing the controller secret requires a restart")
+}
+
 /// Read a controller body under [`MAX_BODY_BYTES`]: the content length is
 /// checked before the first byte, and a chunked body is rejected the
 /// moment it passes the cap, so an oversized (or lying) answer is never

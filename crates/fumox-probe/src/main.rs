@@ -331,6 +331,18 @@ struct Context {
     /// Current meow-rs backoff length in seconds; persisted next to
     /// `meow_retry_at`, see that field.
     meow_backoff_secs: AtomicI64,
+    /// Whether the generated config carries the controller secret.
+    ///
+    /// meow-rs v0.30.0 refuses a reload that adds, changes or removes
+    /// the YAML secret, and the API cannot report the live one
+    /// (`GET /configs` does not carry it). The probe repeats the secret
+    /// it authenticates with, which is the one the kernel runs with in
+    /// the shipped layout (the wrapper renders the same value into its
+    /// bootstrap config). A kernel started with `--secret` runs on an
+    /// empty YAML secret instead, and there the document has to leave the
+    /// key out. The first refusal settles which one it is; the answer is
+    /// remembered for the batches after it.
+    meow_document_has_secret: AtomicBool,
 }
 
 impl Context {
@@ -361,6 +373,7 @@ impl Context {
             meow,
             meow_retry_at: AtomicI64::new(retry_at),
             meow_backoff_secs: AtomicI64::new(backoff),
+            meow_document_has_secret: AtomicBool::new(true),
         })
     }
 
@@ -1787,10 +1800,32 @@ async fn run_tunnel_reload(
     cycle: Arc<Cycle>,
     lane: TunnelLane,
 ) -> anyhow::Result<TunnelOutcome> {
-    let generated = match prepare_engine_config(&ctx, &batch, pins, lane).await {
+    let mut generated = match prepare_engine_config(&ctx, &batch, pins, lane).await {
         Ok(generated) => generated,
         Err(error) => return Ok(fail_tunnel_batch_prepare(&ctx, batch, error).await),
     };
+    let mut reload = ctx.meow.reload_config(&ctx.config.meow.config_path).await;
+    if let Err(error) = &reload
+        && ctx.meow_document_has_secret.load(Ordering::Relaxed)
+        && meow::is_secret_mismatch(error)
+    {
+        // The kernel runs on a YAML secret the probe does not know (a
+        // kernel started with `--secret` has an empty one): the document
+        // has to leave the key out. The answer is remembered, so the next
+        // batches do not pay for the refusal.
+        tracing::info!(
+            "the engine runs on a different controller secret, the generated config leaves it out"
+        );
+        ctx.meow_document_has_secret.store(false, Ordering::Relaxed);
+        generated = match prepare_engine_config(&ctx, &batch, pins, lane).await {
+            Ok(generated) => generated,
+            Err(error) => return Ok(fail_tunnel_batch_prepare(&ctx, batch, error).await),
+        };
+        reload = ctx.meow.reload_config(&ctx.config.meow.config_path).await;
+    }
+    if let Err(error) = reload {
+        return split_or_abort_reload(ctx, batch, pins, cycle, lane, error).await;
+    }
     let included = generated.included;
     // The lanes the speed plan rendered; a lane whose delay check fails
     // simply goes unused this cycle
@@ -1803,9 +1838,6 @@ async fn run_tunnel_reload(
         );
     }
 
-    if let Err(error) = ctx.meow.reload_config(&ctx.config.meow.config_path).await {
-        return split_or_abort_reload(ctx, batch, pins, cycle, lane, error).await;
-    }
     stamp_reload_success(&ctx).await;
 
     // The per-batch decision state: confirmed engine-unavailable events
@@ -2619,7 +2651,9 @@ struct T2Outcome {
 /// quarantine revival batch) to `meow.config_path`.
 ///
 /// The YAML carries every proxy credential in plain text (same exposure
-/// as the SQLite database), so the file is written the hard way: a
+/// as the SQLite database) and the controller secret (the kernel refuses a
+/// reload that changes it, so the document has to repeat the one the
+/// kernel runs with), so the file is written the hard way: a
 /// temporary file in the *same* directory (rename is only atomic within
 /// one filesystem), created exclusively with `O_NOFOLLOW` so a planted
 /// name cannot be written through, mode 0640 set via `fchmod` on the
@@ -2807,6 +2841,14 @@ fn engine_records(
 /// `meow.config_path`. A failure here means the engine never sees the
 /// batch; the callers treat it like a failed reload (rows journaled
 /// unverified, never charged, and the T2 lanes back off).
+///
+/// The document repeats the controller secret (`[meow].api_token`): the
+/// kernel refuses a reload that adds, changes or removes the YAML secret
+/// (meow-rs v0.30.0), so a document without it would be refused and no
+/// tunnel check of the batch would run. A kernel whose own YAML secret
+/// differs from the token (the `--secret` override leaves the YAML
+/// without the key) is served by the document that leaves the key out
+/// instead; see [`Context::meow_document_has_secret`].
 async fn prepare_engine_config(
     ctx: &Context,
     batch: &[proxies::ProxyRow],
@@ -2814,8 +2856,18 @@ async fn prepare_engine_config(
     lane: TunnelLane,
 ) -> anyhow::Result<clash::GeneratedBatch> {
     let plan = speed_plan(ctx, batch, lane).await;
-    let generated = clash::generate(&engine_records(batch, pins), ctx.config.meow.ipv6, &plan)
-        .map_err(|error| anyhow::anyhow!("cannot generate the meow config: {error}"))?;
+    let secret = if ctx.meow_document_has_secret.load(Ordering::Relaxed) {
+        ctx.config.meow.api_token.as_str()
+    } else {
+        ""
+    };
+    let generated = clash::generate(
+        &engine_records(batch, pins),
+        ctx.config.meow.ipv6,
+        &plan,
+        secret,
+    )
+    .map_err(|error| anyhow::anyhow!("cannot generate the meow config: {error}"))?;
     write_meow_config(&ctx.config.meow.config_path, &generated.yaml)?;
     Ok(generated)
 }

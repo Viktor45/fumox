@@ -171,6 +171,22 @@ are stamped when the batch is published.
 
 ### Fixed
 
+- The T2 tunnel checks work again with meow-rs v0.30.0. The new release
+  refuses a `PUT /configs` that adds, changes or removes the YAML
+  `secret` ("changing the controller secret requires a restart"), and the
+  generated batch config carried no `secret` key at all — every reload was
+  refused with `400 Bad Request`, the batch was aborted before a single
+  proxy was tunnel-checked, and the probe logged "meow-rs unavailable, the
+  tunnel batch failed with backoff". The generated config now repeats the
+  controller secret (`[meow].api_token`, the same value the meow container
+  renders into its bootstrap config), so the reload keeps the secret
+  unchanged and goes through. A kernel whose own YAML secret differs from
+  the token (meow-rs started with `--secret` keeps the key out of the
+  YAML) is served by the document that leaves the key out: the probe tries
+  the token first, falls back on the refusal and remembers the answer. The
+  secret stays where it was: the generated file lives in the group-shared
+  exchange volume with mode 0640 and already carries every proxy credential
+  in plain text.
 - `docker-compose.yml` declares its `default` network explicitly, so
   `podman-compose` no longer fails with `RuntimeError: missing networks:
   default`. The network remains project-scoped.

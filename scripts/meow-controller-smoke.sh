@@ -7,6 +7,9 @@
 #   2. the controller rejects a request with no Authorization header
 #      (or a wrong one)
 #   3. the controller answers a request that presents the secret
+#   4. the controller accepts a config that keeps the secret and refuses
+#      one that drops it: meow-rs v0.30.0 refuses a reload that changes
+#      the YAML secret, and the probe's generated config repeats it
 #
 # Usage:
 #   scripts/meow-controller-smoke.sh [image]
@@ -115,6 +118,35 @@ case "$code" in
     2*) echo ">> the controller answered an authenticated request (HTTP $code)" ;;
     *) fail "the controller rejected the valid secret (HTTP $code)" ;;
 esac
+
+# The reload gate of meow-rs v0.30.0: the YAML secret of the candidate
+# document has to be the one the kernel runs with. The probe's generated
+# config repeats it, so the same secret is accepted and a document
+# without the key is refused. The document travels as a base64 payload,
+# so no file has to be readable inside the container.
+reload() {
+    curl -s -o /tmp/fumox-meow-reload.$$ -w '%{http_code}' --max-time 10 \
+        -X PUT -H "Authorization: Bearer $SECRET" \
+        -H 'Content-Type: application/json' \
+        -d "{\"payload\":\"$1\"}" \
+        "http://127.0.0.1:$port/configs"
+}
+
+same="$(printf 'secret: %s\nproxies: []\nrules: []\n' "$SECRET" | base64 | tr -d '\n')"
+code="$(reload "$same")"
+case "$code" in
+    2*) echo ">> the controller accepted a config that keeps the secret (HTTP $code)" ;;
+    *) fail "the controller refused a config that keeps the secret (HTTP $code): $(cat /tmp/fumox-meow-reload.$$)" ;;
+esac
+
+without="$(printf 'proxies: []\nrules: []\n' | base64 | tr -d '\n')"
+code="$(reload "$without")"
+case "$code" in
+    4*) echo ">> the controller refused a config that drops the secret (HTTP $code)" ;;
+    2*) fail "the controller accepted a config that drops the secret (HTTP $code)" ;;
+    *) fail "the controller answered $code to a config that drops the secret" ;;
+esac
+rm -f /tmp/fumox-meow-reload.$$
 
 echo
 echo "meow controller smoke test: all checks passed"

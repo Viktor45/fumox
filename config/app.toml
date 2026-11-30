@@ -665,7 +665,7 @@ fetch_log_days = 7
 # stays reversible («reset status» on the card) until the admin presses
 # «purge removed» on the cleanup panel. The server runs this sweep; the
 # probe daemon does not, its authorizer forbids deleting proxies
-removed_proxies_days = 0
+removed_proxies_days = 3
 
 [log]
 # Диапазон: error | warn | info | debug | trace, других значений нет.

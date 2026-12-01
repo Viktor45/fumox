@@ -4357,7 +4357,7 @@ async fn the_detached_rows_are_counted_marked_and_cleanable() {
         &ProxyListFilter::default(),
         ProxyListOrder::Updated,
         50,
-        None,
+        0,
     )
     .await
     .unwrap();
@@ -5347,7 +5347,7 @@ async fn admin_list_fixture(pool: &DbPool) -> Vec<(i64, &'static str)> {
 /// of them would show a total that does not match the page.
 async fn filtered_ids(pool: &DbPool, filter: &ProxyListFilter) -> (i64, Vec<i64>) {
     let total = count_filtered(pool, filter).await.unwrap();
-    let rows = list_filtered(pool, filter, ProxyListOrder::Updated, 50, None)
+    let rows = list_filtered(pool, filter, ProxyListOrder::Updated, 50, 0)
         .await
         .unwrap();
     let mut ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
@@ -5455,7 +5455,7 @@ async fn admin_list_filter_count_and_rows_match() {
         &ProxyListFilter::default(),
         ProxyListOrder::Updated,
         50,
-        None,
+        0,
     )
     .await
     .unwrap();
@@ -5605,7 +5605,7 @@ async fn admin_list_orders_and_pages() {
         &ProxyListFilter::default(),
         ProxyListOrder::Updated,
         50,
-        None,
+        0,
     )
     .await
     .unwrap();
@@ -5618,7 +5618,7 @@ async fn admin_list_orders_and_pages() {
         &ProxyListFilter::default(),
         ProxyListOrder::Latency,
         50,
-        None,
+        0,
     )
     .await
     .unwrap();
@@ -5631,7 +5631,7 @@ async fn admin_list_orders_and_pages() {
         &ProxyListFilter::default(),
         ProxyListOrder::Name,
         50,
-        None,
+        0,
     )
     .await
     .unwrap();
@@ -5647,7 +5647,7 @@ async fn admin_list_orders_and_pages() {
         &ProxyListFilter::default(),
         ProxyListOrder::Speed,
         50,
-        None,
+        0,
     )
     .await
     .unwrap();
@@ -5656,45 +5656,13 @@ async fn admin_list_orders_and_pages() {
         vec![id_of("d"), id_of("b"), id_of("a"), id_of("c")]
     );
 
-    // Keyset pagination resumes across the unmeasured tier boundary.
-    let first_page = list_page(&pool, ProxyListOrder::Speed, 3, None).await;
-    let second_page = list_page(
-        &pool,
-        ProxyListOrder::Speed,
-        3,
-        Some(&first_page[2].cursor(ProxyListOrder::Speed)),
-    )
-    .await;
-    let first_ids: Vec<i64> = first_page.iter().map(|r| r.id).collect();
-    let second_ids: Vec<i64> = second_page.iter().map(|r| r.id).collect();
-    assert_eq!(first_ids, vec![id_of("d"), id_of("b"), id_of("a")]);
-    assert_eq!(second_ids, vec![id_of("c")]);
-
-    // The last measured page ends on the unmeasured row `c` (the tail of
-    // the speed order): its cursor must be accepted, so paging from it
-    // yields the rows behind it — an empty last page, not the first page
-    // again (an unaccepted cursor falls back to the start of the list)
-    let full = list_page(&pool, ProxyListOrder::Speed, 4, None).await;
-    let tail = full[3].cursor(ProxyListOrder::Speed);
-    assert!(ProxyListOrder::Speed.accepts_cursor(&tail));
-    let after = list_page(&pool, ProxyListOrder::Speed, 3, Some(&tail)).await;
-    assert!(
-        after.is_empty(),
-        "the tail cursor must page past the last row, not fall back to page one"
-    );
-
-    // Keyset pagination: the second page resumes after the last row of
-    // the first one
-    let first_page = list_page(&pool, ProxyListOrder::Updated, 2, None).await;
+    // The pages are windows of the ordered list: the second page starts
+    // where the first one stopped, so no row shows up twice and none is
+    // skipped between them.
+    let first_page = list_page(&pool, ProxyListOrder::Updated, 2, 0).await;
     let first_ids: Vec<i64> = first_page.iter().map(|r| r.id).collect();
     assert_eq!(first_ids, vec![id_of("d"), id_of("c")]);
-    let second_page = list_page(
-        &pool,
-        ProxyListOrder::Updated,
-        2,
-        Some(&first_page[1].cursor(ProxyListOrder::Updated)),
-    )
-    .await;
+    let second_page = list_page(&pool, ProxyListOrder::Updated, 2, 2).await;
     let second_ids: Vec<i64> = second_page.iter().map(|r| r.id).collect();
     assert_eq!(second_ids, vec![id_of("b"), id_of("a")]);
     // A tied pair must not show up on both pages or be skipped between
@@ -5709,63 +5677,31 @@ async fn admin_list_orders_and_pages() {
     every.sort_unstable();
     assert_eq!(all, every, "the pages leave a gap");
 
-    let rows = list_page_backward(
-        &pool,
-        ProxyListOrder::Updated,
-        2,
-        &first_page[0].cursor(ProxyListOrder::Updated),
-    )
-    .await;
-    assert!(rows.is_empty());
+    // The speed order pages the same way: the unmeasured row `c` is the
+    // tail of the list and lands on the second page.
+    let first_page = list_page(&pool, ProxyListOrder::Speed, 3, 0).await;
+    let second_page = list_page(&pool, ProxyListOrder::Speed, 3, 3).await;
+    let first_ids: Vec<i64> = first_page.iter().map(|r| r.id).collect();
+    let second_ids: Vec<i64> = second_page.iter().map(|r| r.id).collect();
+    assert_eq!(first_ids, vec![id_of("d"), id_of("b"), id_of("a")]);
+    assert_eq!(second_ids, vec![id_of("c")]);
 
-    // The page before the second one is the first one again, in reading
-    // order despite being fetched backwards
-    let rows = list_page_backward(
-        &pool,
-        ProxyListOrder::Updated,
-        2,
-        &second_page[0].cursor(ProxyListOrder::Updated),
-    )
-    .await;
-    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    assert_eq!(ids, vec![id_of("d"), id_of("c")]);
+    // A page behind the last row is empty, not the first page again
+    let past_the_end = list_page(&pool, ProxyListOrder::Updated, 2, 4).await;
+    assert!(
+        past_the_end.is_empty(),
+        "a page past the last row must be empty, not the first page again"
+    );
 }
 
-/// One page of the admin list, taken after `cursor` (or the first page
-/// when there is none).
+/// One page of the admin list: the window that starts at `offset`.
 async fn list_page(
     pool: &DbPool,
     order: ProxyListOrder,
     limit: i64,
-    cursor: Option<&ProxyListCursor>,
+    offset: i64,
 ) -> Vec<ProxyListRow> {
-    let page = cursor.map(|cursor| ProxyListPage {
-        cursor: cursor.clone(),
-        direction: ProxyListDirection::Forward,
-    });
-    list_filtered(
-        pool,
-        &ProxyListFilter::default(),
-        order,
-        limit,
-        page.as_ref(),
-    )
-    .await
-    .unwrap()
-}
-
-/// The page of the admin list *before* `cursor`.
-async fn list_page_backward(
-    pool: &DbPool,
-    order: ProxyListOrder,
-    limit: i64,
-    cursor: &ProxyListCursor,
-) -> Vec<ProxyListRow> {
-    let page = ProxyListPage {
-        cursor: cursor.clone(),
-        direction: ProxyListDirection::Backward,
-    };
-    list_filtered(pool, &ProxyListFilter::default(), order, limit, Some(&page))
+    list_filtered(pool, &ProxyListFilter::default(), order, limit, offset)
         .await
         .unwrap()
 }

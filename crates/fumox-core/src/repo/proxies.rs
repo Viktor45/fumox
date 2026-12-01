@@ -1354,221 +1354,6 @@ impl ProxyListOrder {
             Self::Name => "p.name COLLATE NOCASE ASC, p.id DESC",
         }
     }
-
-    /// The same order, walked backwards: how a page before the cursor is
-    /// fetched and then turned back into the reading order.
-    fn reverse_order_sql(self) -> &'static str {
-        match self {
-            Self::Updated => "p.updated_at ASC, p.id ASC",
-            Self::Latency => "p.latency_ms IS NULL DESC, p.latency_ms DESC, p.id ASC",
-            Self::Speed => "p.speed_mbps IS NULL DESC, p.speed_mbps ASC, p.id ASC",
-            Self::Name => "p.name COLLATE NOCASE DESC, p.id ASC",
-        }
-    }
-
-    /// Whether `cursor` is a position in this order; a cursor of another
-    /// sort is not, the browser falls back to the first page instead of
-    /// paging from a key that means nothing here.
-    pub fn accepts_cursor(self, cursor: &ProxyListCursor) -> bool {
-        matches!(
-            (self, cursor),
-            (Self::Updated, ProxyListCursor::Updated { .. })
-                | (Self::Latency, ProxyListCursor::Latency { .. })
-                | (Self::Speed, ProxyListCursor::Speed { .. })
-                | (Self::Speed, ProxyListCursor::SpeedUnmeasured { .. })
-                | (Self::Name, ProxyListCursor::Name { .. })
-        )
-    }
-
-    /// The keyset predicate that selects the rows on one side of
-    /// `cursor`, with the values the predicate binds. The predicate
-    /// repeats the sort key of the order, so "after the cursor" means
-    /// exactly "the rows the next page shows"; the tie-break direction
-    /// of the order decides which of two equal keys comes first. `None`
-    /// when the cursor does not belong to this order.
-    fn keyset(
-        self,
-        cursor: &ProxyListCursor,
-        direction: ProxyListDirection,
-    ) -> Option<(String, Vec<KeysetValue>)> {
-        if !self.accepts_cursor(cursor) {
-            return None;
-        }
-        let forward = direction == ProxyListDirection::Forward;
-        match (self, cursor) {
-            (Self::Updated, ProxyListCursor::Updated { updated_at, id }) => {
-                let cmp = if forward { "<" } else { ">" };
-                Some((
-                    format!("(p.updated_at {cmp} ?) OR (p.updated_at = ? AND p.id {cmp} ?)"),
-                    vec![
-                        KeysetValue::Int(*updated_at),
-                        KeysetValue::Int(*updated_at),
-                        KeysetValue::Int(*id),
-                    ],
-                ))
-            }
-            (
-                Self::Latency,
-                ProxyListCursor::Latency {
-                    latency_ms: Some(latency),
-                    id,
-                },
-            ) => {
-                // The measured rows come first, the unmeasured last: a
-                // cursor inside the measured tier sees the rest of that
-                // tier and, past its end, the unmeasured rows; a cursor
-                // inside the unmeasured tier sees only the rows behind it
-                // in that tier
-                let (clause, values) = if forward {
-                    (
-                        "(p.latency_ms IS NULL) OR (p.latency_ms IS NOT NULL AND \
-                         (p.latency_ms > ? OR (p.latency_ms = ? AND p.id < ?)))"
-                            .to_string(),
-                        vec![
-                            KeysetValue::Int(*latency),
-                            KeysetValue::Int(*latency),
-                            KeysetValue::Int(*id),
-                        ],
-                    )
-                } else {
-                    (
-                        "(p.latency_ms IS NOT NULL AND \
-                         (p.latency_ms < ? OR (p.latency_ms = ? AND p.id > ?)))"
-                            .to_string(),
-                        vec![
-                            KeysetValue::Int(*latency),
-                            KeysetValue::Int(*latency),
-                            KeysetValue::Int(*id),
-                        ],
-                    )
-                };
-                Some((clause, values))
-            }
-            (
-                Self::Latency,
-                ProxyListCursor::Latency {
-                    latency_ms: None,
-                    id,
-                },
-            ) => {
-                let clause = if forward {
-                    "(p.latency_ms IS NULL AND p.id < ?)"
-                } else {
-                    "(p.latency_ms IS NOT NULL OR (p.latency_ms IS NULL AND p.id > ?))"
-                };
-                Some((clause.to_string(), vec![KeysetValue::Int(*id)]))
-            }
-            (Self::Name, ProxyListCursor::Name { name, id }) => {
-                let cmp = if forward { ">" } else { "<" };
-                let tie = if forward { "<" } else { ">" };
-                Some((
-                    format!(
-                        "(p.name COLLATE NOCASE {cmp} ?) OR \
-                         (p.name COLLATE NOCASE = ? AND p.id {tie} ?)"
-                    ),
-                    vec![
-                        KeysetValue::Text(name.clone()),
-                        KeysetValue::Text(name.clone()),
-                        KeysetValue::Int(*id),
-                    ],
-                ))
-            }
-            (Self::Speed, ProxyListCursor::Speed { speed_mbps, id }) => {
-                // Fastest first, unmeasured rows last: the same tier logic
-                // as latency, with the comparison reversed because a
-                // larger speed sorts before a smaller one
-                let (clause, values) = if forward {
-                    (
-                        "(p.speed_mbps IS NULL) OR (p.speed_mbps IS NOT NULL AND \
-                         (p.speed_mbps < ? OR (p.speed_mbps = ? AND p.id < ?)))"
-                            .to_string(),
-                        vec![
-                            KeysetValue::Float(*speed_mbps),
-                            KeysetValue::Float(*speed_mbps),
-                            KeysetValue::Int(*id),
-                        ],
-                    )
-                } else {
-                    (
-                        "(p.speed_mbps IS NOT NULL AND \
-                         (p.speed_mbps > ? OR (p.speed_mbps = ? AND p.id > ?)))"
-                            .to_string(),
-                        vec![
-                            KeysetValue::Float(*speed_mbps),
-                            KeysetValue::Float(*speed_mbps),
-                            KeysetValue::Int(*id),
-                        ],
-                    )
-                };
-                Some((clause, values))
-            }
-            (Self::Speed, ProxyListCursor::SpeedUnmeasured { id }) => {
-                let clause = if forward {
-                    "(p.speed_mbps IS NULL AND p.id < ?)"
-                } else {
-                    "(p.speed_mbps IS NOT NULL OR (p.speed_mbps IS NULL AND p.id > ?))"
-                };
-                Some((clause.to_string(), vec![KeysetValue::Int(*id)]))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// One bound value of a keyset predicate: the key is a mix of integers
-/// and text (a display name), so the values cannot go through the
-/// text-only filter binder.
-#[derive(Debug, Clone)]
-enum KeysetValue {
-    Int(i64),
-    Float(f64),
-    Text(String),
-}
-
-/// The sort key of one row of the admin proxy browser: the next keyset
-/// page starts after the key of the last row of the current one, so a
-/// page costs one index seek instead of a walk over everything it skips.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ProxyListCursor {
-    /// `(updated_at, id)` of the default order.
-    Updated {
-        updated_at: i64,
-        id: i64,
-    },
-    /// `(latency_ms, id)`; `None` is an unmeasured row, which the order
-    /// puts last.
-    Latency {
-        latency_ms: Option<i64>,
-        id: i64,
-    },
-    /// `(speed_mbps, id)`; the order is descending, and an unmeasured
-    /// row comes last (its own cursor variant).
-    Speed {
-        speed_mbps: f64,
-        id: i64,
-    },
-    SpeedUnmeasured {
-        id: i64,
-    },
-    /// `(name, id)`; the name compares case-insensitively.
-    Name {
-        name: String,
-        id: i64,
-    },
-}
-
-/// Which side of the cursor a keyset page takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyListDirection {
-    Forward,
-    Backward,
-}
-
-/// Where one page of the admin proxy browser starts.
-#[derive(Debug, Clone)]
-pub struct ProxyListPage {
-    pub cursor: ProxyListCursor,
-    pub direction: ProxyListDirection,
 }
 
 /// Filter parameters of the admin proxy browser ([`count_filtered`] /
@@ -1684,34 +1469,6 @@ pub struct ProxyListRow {
     pub detached: bool,
 }
 
-impl ProxyListRow {
-    /// The keyset cursor of this row: the sort key the next page resumes
-    /// after.
-    pub fn cursor(&self, order: ProxyListOrder) -> ProxyListCursor {
-        match order {
-            ProxyListOrder::Updated => ProxyListCursor::Updated {
-                updated_at: self.updated_at,
-                id: self.id,
-            },
-            ProxyListOrder::Latency => ProxyListCursor::Latency {
-                latency_ms: self.latency_ms,
-                id: self.id,
-            },
-            ProxyListOrder::Speed => match self.speed_mbps {
-                Some(speed_mbps) => ProxyListCursor::Speed {
-                    speed_mbps,
-                    id: self.id,
-                },
-                None => ProxyListCursor::SpeedUnmeasured { id: self.id },
-            },
-            ProxyListOrder::Name => ProxyListCursor::Name {
-                name: self.name.clone(),
-                id: self.id,
-            },
-        }
-    }
-}
-
 /// Count the rows the admin proxy browser would show for `filter`: the
 /// same clause set [`list_filtered`] applies.
 pub async fn count_filtered(pool: &DbPool, filter: &ProxyListFilter) -> crate::Result<i64> {
@@ -1727,37 +1484,19 @@ pub async fn count_filtered(pool: &DbPool, filter: &ProxyListFilter) -> crate::R
 
 /// One page of the admin proxy browser for `filter`, ordered by `order`.
 ///
-/// Keyset cursor, not `OFFSET`: the page resumes from the sort key of a
-/// row (`page`), so the database seeks straight to it instead of walking
-/// over every row the page skips. A page taken *before* the cursor comes
-/// out in the reading order even though it is fetched backwards.
+/// The page is a window of the ordered list: `offset` skips the rows of
+/// the pages before it, `limit` caps the rows it returns. The number of
+/// pages comes from [`count_filtered`], so the browser can offer a
+/// numbered pager.
 pub async fn list_filtered(
     pool: &DbPool,
     filter: &ProxyListFilter,
     order: ProxyListOrder,
     limit: i64,
-    page: Option<&ProxyListPage>,
+    offset: i64,
 ) -> crate::Result<Vec<ProxyListRow>> {
     let wf = filter.where_filter();
     let filter_sql = wf.sql();
-    let keyset = page.and_then(|page| order.keyset(&page.cursor, page.direction));
-    let (clause, keyset_values) = match keyset {
-        Some((predicate, values)) => {
-            let clause = if filter_sql.is_empty() {
-                format!(" WHERE {predicate}")
-            } else {
-                format!("{filter_sql} AND {predicate}")
-            };
-            (clause, values)
-        }
-        None => (filter_sql, Vec::new()),
-    };
-    let backwards = page.is_some_and(|page| page.direction == ProxyListDirection::Backward);
-    let sort = if backwards {
-        order.reverse_order_sql()
-    } else {
-        order.order_sql()
-    };
     let sql = format!(
         "SELECT p.id, p.scheme, p.name, p.host, p.port, p.status, p.latency_ms, p.geo_country,
                 p.speed_mbps, p.egress_country, p.cf_colo, p.updated_at,
@@ -1767,25 +1506,19 @@ pub async fn list_filtered(
          FROM proxies p
          LEFT JOIN (SELECT proxy_id FROM proxy_source_links GROUP BY proxy_id) lnk
                 ON lnk.proxy_id = p.id
-         {join}{clause}
+         {join}{filter_sql}
          ORDER BY {sort}
-         LIMIT ?",
+         LIMIT ? OFFSET ?",
         alias = COVERAGE_ALIAS,
         join = coverage_join_sql(),
+        sort = order.order_sql(),
     );
-    let mut query =
-        sqlx::query_as::<_, ProxyListRow>(sqlx::AssertSqlSafe(sql)).bind_where_filter(wf.values());
-    for value in &keyset_values {
-        query = match value {
-            KeysetValue::Int(value) => query.bind(*value),
-            KeysetValue::Float(value) => query.bind(*value),
-            KeysetValue::Text(value) => query.bind(value.as_str()),
-        };
-    }
-    let mut rows = query.bind(limit).fetch_all(pool).await?;
-    if backwards {
-        rows.reverse();
-    }
+    let rows = sqlx::query_as::<_, ProxyListRow>(sqlx::AssertSqlSafe(sql))
+        .bind_where_filter(wf.values())
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
     Ok(rows)
 }
 

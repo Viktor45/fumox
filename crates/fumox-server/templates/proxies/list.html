@@ -248,19 +248,31 @@ instead of waiting for the random sample. #}
       <label for="px-q">{{ self.t("common.search") }}</label>
       <input type="text" id="px-q" name="q" value="{{ f_q }}" placeholder="{{ self.t("px.search_placeholder") }}">
     </div>
+    {#- The page size: it rides along with every filter change, so the
+    operator keeps the page size they picked. The page number does not
+    (a new filter starts at the first page). -#}
+    <div class="field">
+      <label for="px-per-page">{{ self.t("px.page_size_label") }}</label>
+      <select id="px-per-page" name="per_page">
+        {% for (size, selected) in page_sizes %}
+        <option value="{{ size }}" {% if selected %}selected{% endif %}>{{ size }}</option>
+        {% endfor %}
+      </select>
+    </div>
   </div>
   <button class="btn" type="submit">{{ self.t("common.apply") }}</button>
   {#- One click back to the unfiltered list: the empty-state link below
   only helps when nothing matched, this one works while rows are
-  still on the page. -#}
-  {% if self.filters_active() %}<a class="btn" href="/admin/proxies">{{ self.t("px.clear_filters") }}</a>{% endif %}
+  still on the page. The page size survives, the filters do not. -#}
+  {% if self.filters_active() %}<a class="btn" href="/admin/proxies?per_page={{ per_page }}">{{
+    self.t("px.clear_filters") }}</a>{% endif %}
 </form>
 
 <div class="panel">
   {% if rows.is_empty() %}
   <p class="muted">
     {{ self.t("px.nothing_found") }}
-    {% if self.filters_active() %} <a href="/admin/proxies">{{ self.t("px.clear_filters") }}</a>
+    {% if self.filters_active() %} <a href="/admin/proxies?per_page={{ per_page }}">{{ self.t("px.clear_filters") }}</a>
     {% else %}{{ self.t("px.empty_base_hint") }} <a href="/admin/sources/new">{{ self.t("src.add") }}</a>{% endif %}
   </p>
   {% else %}
@@ -343,15 +355,28 @@ instead of waiting for the random sample. #}
   </div>
   {% endif %}
 
-  {# Keyset navigation: the links carry the cursor of the page they
-  lead to, so the browser seeks straight to it. #}
-  {% if nav_first.is_some() || nav_prev.is_some() || nav_next.is_some() %}
+  {# Numbered pager: every link carries the page, the page size and the
+  filters of the current view, so the list stays filtered while it is
+  paged. The page on screen is text, not a link. #}
+  {% if pages > 1 %}
   <nav class="pagination" aria-label="{{ self.t("px.pagination_label") }}">
-    {% if let Some(link) = nav_first %}<a class="page" href="{{ link }}">{{ self.t("px.page_first") }}</a>{% endif %}
-    {% if let Some(link) = nav_prev %}<a class="page" href="{{ link }}" rel="prev">{{ self.t("px.page_prev") }}</a>{%
-    endif %}
-    {% if let Some(link) = nav_next %}<a class="page" href="{{ link }}" rel="next">{{ self.t("px.page_next") }}</a>{%
-    endif %}
+    <span class="muted small">{{ self.t_named("px.page_of", &[("n", page.to_string()), ("total",
+      pages.to_string())][..]) }}</span>
+    {% if let Some(link) = nav_prev %}<a class="page" href="{{ link }}" rel="prev" aria-label="{{
+      self.t("px.page_prev") }}">{{ self.t("px.page_prev") }}</a>{% endif %}
+    {% for entry in pager %}
+    {% match entry %}
+    {% when PagerEntry::Page with (number, link, current) %}
+    {% if current %}<span class="page current" aria-current="page" aria-label="{{
+      self.t_named("px.page_label", &[("n", number.to_string())][..]) }}">{{ number }}</span>
+    {% else %}<a class="page" href="{{ link }}" aria-label="{{
+      self.t_named("px.page_label", &[("n", number.to_string())][..]) }}">{{ number }}</a>{% endif %}
+    {% when PagerEntry::Gap %}
+    <span class="gap" aria-hidden="true">…</span>
+    {% endmatch %}
+    {% endfor %}
+    {% if let Some(link) = nav_next %}<a class="page" href="{{ link }}" rel="next" aria-label="{{
+      self.t("px.page_next") }}">{{ self.t("px.page_next") }}</a>{% endif %}
   </nav>
   {% endif %}
 </div>

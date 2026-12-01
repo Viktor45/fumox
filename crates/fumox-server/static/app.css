@@ -839,6 +839,9 @@ pre.mono { white-space: pre-wrap; }
 }
 .pagination span.current { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .pagination a:active { background: var(--btn-hover); }
+/* The gap of a numbered pager: the pages it stands for are not shown,
+   so it carries no border and no background of its own. */
+.pagination .gap { color: var(--muted); padding: 0 2px; }
 
 .filters {
   display: flex;

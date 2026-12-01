@@ -18,18 +18,29 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use std::net::SocketAddr;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fumox_core::models::{CountryCode, ProxyStatus, Scheme, now_ts};
 use fumox_core::repo::probe as probe_repo;
 use fumox_core::repo::proxies::{
-    self, CheckCoverage, ProxyLinkRow, ProxyListCursor, ProxyListDirection, ProxyListFilter,
-    ProxyListOrder, ProxyListPage, ProxyListRow,
+    self, CheckCoverage, ProxyLinkRow, ProxyListFilter, ProxyListOrder, ProxyListRow,
 };
 
 /// The placeholder every cell without a value renders: a bare comma or an
 /// empty string in its place reads as a typo or as missing markup.
 const NO_VALUE: &str = "–";
+
+/// The page sizes the picker of the filter panel offers. The first one
+/// is the default the panel shows (`PAGE_SIZE`).
+const PAGE_SIZES: [i64; 4] = [50, 25, 100, 200];
+
+/// One entry of the numbered pager: a page of the list or the gap that
+/// stands for the pages the pager leaves out.
+enum PagerEntry {
+    /// A page of the list: its number, the link to it and whether it is
+    /// the page on screen.
+    Page(i64, String, bool),
+    /// The pages between two shown ones.
+    Gap,
+}
 
 #[derive(Template)]
 #[template(path = "proxies/list.html")]
@@ -47,9 +58,17 @@ struct ProxiesListTemplate {
     /// Count of rows without a source link (unfiltered); no feed reaches
     /// them and no probe lane can pick them up.
     detached_count: i64,
-    /// Link to the first page of the list; `None` while the first page
-    /// is shown.
-    nav_first: Option<String>,
+    /// The page on screen (1-based) and the number of pages the filter
+    /// yields.
+    page: i64,
+    pages: i64,
+    /// The rows per page the list shows.
+    per_page: i64,
+    /// The page sizes the picker offers.
+    page_sizes: Vec<(i64, bool)>,
+    /// The numbered pages of the pager, with a gap where the pages in
+    /// between are left out.
+    pager: Vec<PagerEntry>,
     /// Link to the page before this one; `None` while the first page is
     /// shown.
     nav_prev: Option<String>,
@@ -67,10 +86,10 @@ struct ProxiesListTemplate {
     f_speed: String,
     /// Active egress-country filter ("" = no filter).
     f_egress: String,
-    /// The current view as a query string (empty when nothing narrows
-    /// it). The bulk-action dialogs carry it as a hidden field, so the
-    /// redirect after an action lands back on the same filtered page
-    /// instead of resetting the operator's view.
+    /// The current view as a query string. The bulk-action dialogs carry
+    /// it as a hidden field, so the redirect after an action lands back
+    /// on the same page of the same filtered list instead of resetting
+    /// the operator's view.
     view_query: String,
     all_statuses: Vec<(String, bool)>,
     all_schemes: Vec<(String, bool)>,
@@ -164,82 +183,6 @@ fn urlencoding(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
-// Keyset cursor: the browser pages with a cursor instead of a page
-// number, so the database seeks straight to the last row instead of
-// walking over every row the page skips. The cursor travels as one
-// opaque token, so a display name cannot break the query string.
-
-/// The token of one cursor: `side|tag|id|value`, base64url-encoded.
-///
-/// The name is the last field, so a name that holds a `|` survives the
-/// split. The value of the latency tag is empty for an unmeasured row.
-fn encode_list_cursor(cursor: &ProxyListCursor, direction: ProxyListDirection) -> String {
-    let side = match direction {
-        ProxyListDirection::Forward => 'f',
-        ProxyListDirection::Backward => 'b',
-    };
-    let (tag, id, value) = match cursor {
-        ProxyListCursor::Updated { updated_at, id } => ('u', *id, updated_at.to_string()),
-        ProxyListCursor::Latency { latency_ms, id } => (
-            'l',
-            *id,
-            latency_ms.map(|ms| ms.to_string()).unwrap_or_default(),
-        ),
-        ProxyListCursor::Name { name, id } => ('n', *id, name.clone()),
-        ProxyListCursor::Speed { speed_mbps, id } => ('s', *id, speed_mbps.to_string()),
-        ProxyListCursor::SpeedUnmeasured { id } => ('s', *id, String::new()),
-    };
-    URL_SAFE_NO_PAD.encode(format!("{side}|{tag}|{id}|{value}"))
-}
-
-/// The cursor a token carries, or `None` for a token this browser did
-/// not write. A damaged token is not an error: the list falls back to
-/// its first page.
-fn decode_list_cursor(token: &str) -> Option<(ProxyListCursor, ProxyListDirection)> {
-    let raw = URL_SAFE_NO_PAD.decode(token).ok()?;
-    let payload = String::from_utf8(raw).ok()?;
-    let mut parts = payload.splitn(4, '|');
-    let side = parts.next()?;
-    let tag = parts.next()?;
-    let id: i64 = parts.next()?.parse().ok()?;
-    let value = parts.next()?;
-    let direction = match side {
-        "f" => ProxyListDirection::Forward,
-        "b" => ProxyListDirection::Backward,
-        _ => return None,
-    };
-    let cursor = match tag {
-        "u" => ProxyListCursor::Updated {
-            updated_at: value.parse().ok()?,
-            id,
-        },
-        "l" => ProxyListCursor::Latency {
-            latency_ms: if value.is_empty() {
-                None
-            } else {
-                Some(value.parse().ok()?)
-            },
-            id,
-        },
-        "n" => ProxyListCursor::Name {
-            name: value.to_string(),
-            id,
-        },
-        "s" => {
-            if value.is_empty() {
-                ProxyListCursor::SpeedUnmeasured { id }
-            } else {
-                ProxyListCursor::Speed {
-                    speed_mbps: value.parse().ok()?,
-                    id,
-                }
-            }
-        }
-        _ => return None,
-    };
-    Some((cursor, direction))
-}
-
 /// The filter and sort parameters of the current view as a query-string
 /// suffix (empty when nothing narrows the list). The pagination links
 /// carry them, so a filtered list stays filtered while it is paged.
@@ -284,8 +227,8 @@ fn list_query_suffix(filter: &ProxyListFilter, order: ProxyListOrder) -> String 
 
 /// The filter keys the bulk-action dialogs may carry back to the list.
 const VIEW_KEYS: [&str; 11] = [
-    "status", "scheme", "country", "source", "q", "coverage", "speed", "egress", "sort",
-    "per_page", "cur",
+    "status", "scheme", "country", "source", "q", "coverage", "speed", "egress", "sort", "page",
+    "per_page",
 ];
 
 /// The redirect target of a bulk action: the list, back on the view the
@@ -318,27 +261,46 @@ fn list_view_target(form: &[(String, String)]) -> String {
     }
 }
 
-/// The link to one page of the browser: the cursor token of the page
-/// (absent for the first page) and the parameters of the current view.
-fn list_page_link(
-    suffix: &str,
-    per_page: i64,
-    cursor: Option<&ProxyListCursor>,
-    direction: ProxyListDirection,
-) -> String {
-    let mut link = format!("/admin/proxies?per_page={per_page}");
-    if let Some(cursor) = cursor {
-        // The base64url alphabet needs no escaping in a query string
-        link.push_str(&format!("&cur={}", encode_list_cursor(cursor, direction)));
+/// The link to one page of the list: the page number, the page size and
+/// the parameters of the current view (the filters and the sort). Every
+/// link carries the whole view, so a filtered list stays filtered and
+/// keeps its page size while it is paged.
+fn list_page_link(suffix: &str, per_page: i64, page: i64) -> String {
+    format!("/admin/proxies?page={page}&per_page={per_page}{suffix}")
+}
+
+/// The pages the pager shows: the first and the last one, the pages
+/// around the one on screen, and nothing else. The pages in between are
+/// left out and shown as a gap.
+fn pager_pages(current: i64, pages: i64) -> Vec<i64> {
+    (1..=pages)
+        .filter(|page| *page == 1 || *page == pages || (page - current).abs() <= 2)
+        .collect()
+}
+
+/// The entries of the numbered pager: the shown pages with their links
+/// and a gap where the pages in between are left out.
+fn pager_entries(current: i64, pages: i64, suffix: &str, per_page: i64) -> Vec<PagerEntry> {
+    let mut entries: Vec<PagerEntry> = Vec::new();
+    let mut previous = 0;
+    for page in pager_pages(current, pages) {
+        if previous != 0 && page > previous + 1 {
+            entries.push(PagerEntry::Gap);
+        }
+        entries.push(PagerEntry::Page(
+            page,
+            list_page_link(suffix, per_page, page),
+            page == current,
+        ));
+        previous = page;
     }
-    link.push_str(suffix);
-    link
+    entries
 }
 
 /// The parsed query parameters of the list view: the filter fields, the
-/// sort key, the coverage bucket and the page size. The whitelists, the
-/// defaults and the logging of rejected values live here, so the handler
-/// itself reads as fetch-and-render.
+/// sort key, the coverage bucket, the page size and the page number. The
+/// whitelists, the defaults and the logging of rejected values live
+/// here, so the handler itself reads as fetch-and-render.
 struct ListViewQuery {
     statuses: Vec<String>,
     scheme: String,
@@ -358,6 +320,10 @@ struct ListViewQuery {
     /// The egress-country filter (`""` = no filter).
     egress: String,
     per_page: i64,
+    /// The page of the list the request asks for (1-based). A page
+    /// below the first one is the first page; a page behind the last one
+    /// is clamped to the last one once the total is known.
+    page: i64,
 }
 
 impl ListViewQuery {
@@ -436,6 +402,11 @@ impl ListViewQuery {
             speed_measured,
             egress: params.get("egress").cloned().unwrap_or_default(),
             per_page: clamp_limit(params.get("per_page").and_then(|v| v.parse().ok())),
+            page: params
+                .get("page")
+                .and_then(|v| v.parse().ok())
+                .filter(|page| *page >= 1)
+                .unwrap_or(1),
         }
     }
 
@@ -456,10 +427,10 @@ impl ListViewQuery {
     }
 }
 
-/// The five independent reads of the list screen — the filtered total
-/// for the pagination line, the unfiltered `removed` and detached
-/// counters, the page rows, and the egress-country dropdown options —
-/// run concurrently in one `try_join!`
+/// The four independent reads of the list screen — the unfiltered
+/// `removed` and detached counters, the page rows, and the
+/// egress-country dropdown options — run concurrently in one
+/// `try_join!`
 /// (SQLite reads run concurrently in WAL mode) with one error site for
 /// their identical handlers.
 ///
@@ -473,33 +444,29 @@ async fn list_reads(
     filter: &ProxyListFilter,
     order: ProxyListOrder,
     per_page: i64,
-    page: Option<&ProxyListPage>,
-) -> fumox_core::Result<(i64, i64, i64, Vec<ProxyListRow>, Vec<String>)> {
+    offset: i64,
+) -> fumox_core::Result<(i64, i64, Vec<ProxyListRow>, Vec<String>)> {
     tokio::try_join!(
-        proxies::count_filtered(&state.pool, filter),
         proxies::count_removed(&state.pool),
         proxies::count_detached(&state.pool),
-        proxies::list_filtered(&state.pool, filter, order, per_page + 1, page),
+        proxies::list_filtered(&state.pool, filter, order, per_page, offset),
         proxies::distinct_egress_countries(&state.pool),
     )
 }
 
-/// The three navigation links of the pager: the first page (only while a
-/// later page is shown), the page before and the page after.
-fn nav_links(
-    suffix: &str,
-    per_page: i64,
-    paged: bool,
-    prev: Option<&(ProxyListCursor, ProxyListDirection)>,
-    next: Option<&(ProxyListCursor, ProxyListDirection)>,
-) -> (Option<String>, Option<String>, Option<String>) {
-    let nav_first =
-        paged.then(|| list_page_link(suffix, per_page, None, ProxyListDirection::Forward));
-    let nav_prev =
-        prev.map(|(cursor, direction)| list_page_link(suffix, per_page, Some(cursor), *direction));
-    let nav_next =
-        next.map(|(cursor, direction)| list_page_link(suffix, per_page, Some(cursor), *direction));
-    (nav_first, nav_prev, nav_next)
+/// The options of the page-size picker: every size the panel offers
+/// with the flag that marks the size in use. A size outside the offered
+/// ones (a hand-written link) is shown as well, so the picker never
+/// contradicts the page it renders.
+fn page_size_options(selected: i64) -> Vec<(i64, bool)> {
+    let mut options: Vec<(i64, bool)> = PAGE_SIZES
+        .iter()
+        .map(|size| (*size, *size == selected))
+        .collect();
+    if !options.iter().any(|(size, _)| *size == selected) {
+        options.insert(0, (selected, true));
+    }
+    options
 }
 
 /// The options of the status multi-select: every status of the core
@@ -536,49 +503,33 @@ pub async fn proxies_list(
     let filter = query.filter();
     let order = ProxyListOrder::from_param(&query.sort);
 
-    // The cursor of the requested page. A token of another sort is not a
-    // position in this one, so the list falls back to its first page
-    // instead of paging from a key that means nothing here
-    let requested = params
-        .get("cur")
-        .and_then(|token| decode_list_cursor(token))
-        .filter(|(cursor, _)| order.accepts_cursor(cursor));
-    let page = requested.as_ref().map(|(cursor, direction)| ProxyListPage {
-        cursor: cursor.clone(),
-        direction: *direction,
-    });
+    // The filtered total comes first: it decides how many pages the list
+    // has, and the page the request may show. A page behind the last one
+    // (rows deleted while the operator was on it, or a hand-written
+    // link) falls back to the last page instead of an empty table.
+    let total = match proxies::count_filtered(&state.pool, &filter).await {
+        Ok(total) => total,
+        Err(err) => return server_error(&state, &headers, "proxies.list", &err),
+    };
+    // The number of pages the filter yields; an empty list still has
+    // one (empty) page, so the page number never falls below one
+    let pages = (total.saturating_add(query.per_page - 1) / query.per_page).max(1);
+    let page = query.page.min(pages);
+    let offset = (page - 1) * query.per_page;
 
-    let (total, removed_count, detached_count, mut rows, egress_countries) =
-        match list_reads(&state, &filter, order, query.per_page, page.as_ref()).await {
+    let (removed_count, detached_count, rows, egress_countries) =
+        match list_reads(&state, &filter, order, query.per_page, offset).await {
             Ok(reads) => reads,
             Err(err) => return server_error(&state, &headers, "proxies.list", &err),
         };
 
-    // The side of the cursor the page takes: a page reached backwards
-    // holds the rows right before the cursor, a page reached forwards
-    // the rows right after it
-    let backward = page
-        .as_ref()
-        .is_some_and(|page| page.direction == ProxyListDirection::Backward);
-
-    // The page body and its neighbours, the shape shared with the fetch
-    // journal (`keyset_page`)
-    let (prev_cursor, next_cursor) =
-        super::logs::keyset_page(&mut rows, page.is_some(), backward, query.per_page, |row| {
-            row.cursor(order)
-        });
-    let prev = prev_cursor.map(|cursor| (cursor, ProxyListDirection::Backward));
-    let next = next_cursor.map(|cursor| (cursor, ProxyListDirection::Forward));
-
+    // The parameters of the current view travel with every pager link,
+    // so the filters and the sort survive the paging
     let suffix = list_query_suffix(&filter, order);
-    let view_query = suffix.strip_prefix('&').unwrap_or_default().to_string();
-    let (nav_first, nav_prev, nav_next) = nav_links(
-        &suffix,
-        query.per_page,
-        page.is_some(),
-        prev.as_ref(),
-        next.as_ref(),
-    );
+    let view_query = format!("page={page}&per_page={}{suffix}", query.per_page);
+    let pager = pager_entries(page, pages, &suffix, query.per_page);
+    let nav_prev = (page > 1).then(|| list_page_link(&suffix, query.per_page, page - 1));
+    let nav_next = (page < pages).then(|| list_page_link(&suffix, query.per_page, page + 1));
 
     // The country dropdown of the filter panel: a failed read answers
     // like every other query of this screen — the page says so instead of
@@ -609,7 +560,11 @@ pub async fn proxies_list(
             total,
             removed_count,
             detached_count,
-            nav_first,
+            page,
+            pages,
+            per_page: query.per_page,
+            page_sizes: page_size_options(query.per_page),
+            pager,
             nav_prev,
             nav_next,
             f_statuses: query.statuses,
@@ -1456,6 +1411,7 @@ fn refresh_geo(state: &AdminState, proxy_id: i64, host: &str) -> tokio::task::Jo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::handlers::PAGE_SIZE;
 
     /// The credential of a proxy card is a secret: the card shows the
     /// mask, never the stored value. A `user:pass` credential keeps the
@@ -1535,96 +1491,49 @@ mod tests {
         assert_eq!(pretty_trace(&Some(String::new())), "");
     }
 
-    /// The cursor token is the whole contract between the browser and
-    /// the database: the sort key of the row a page resumes from and the
-    /// side of it the page takes.
+    /// The numbered pager shows the first and the last page, the pages
+    /// around the one on screen, and a gap where the pages in between are
+    /// left out. A short list shows every page.
     #[test]
-    fn the_cursor_token_round_trips() {
-        let cursors = [
-            ProxyListCursor::Updated {
-                updated_at: 42,
-                id: 7,
-            },
-            ProxyListCursor::Latency {
-                latency_ms: Some(120),
-                id: 7,
-            },
-            // An unmeasured row has no latency to carry
-            ProxyListCursor::Latency {
-                latency_ms: None,
-                id: 7,
-            },
-            ProxyListCursor::Speed {
-                speed_mbps: 48.5,
-                id: 7,
-            },
-            // An unmeasured speed row carries no float to parse
-            ProxyListCursor::SpeedUnmeasured { id: 7 },
-            // A name may hold anything, including the separator of the
-            // token's own payload
-            ProxyListCursor::Name {
-                name: "node | 7: ru".into(),
-                id: 7,
-            },
-        ];
-        for cursor in cursors {
-            for direction in [ProxyListDirection::Forward, ProxyListDirection::Backward] {
-                let token = encode_list_cursor(&cursor, direction);
-                assert!(
-                    !token.contains(['|', '&', '=', ' ', '+', '/']),
-                    "the token must survive a query string: {token}"
-                );
-                assert_eq!(
-                    decode_list_cursor(&token),
-                    Some((cursor.clone(), direction)),
-                    "the token must decode back into its cursor"
-                );
-            }
-        }
-    }
+    fn the_numbered_pager_shows_the_pages_around_the_one_on_screen() {
+        assert_eq!(pager_pages(1, 1), vec![1]);
+        assert_eq!(pager_pages(1, 3), vec![1, 2, 3]);
+        assert_eq!(pager_pages(3, 3), vec![1, 2, 3]);
+        // A long list: the two ends and the window around the current page
+        assert_eq!(pager_pages(10, 20), vec![1, 8, 9, 10, 11, 12, 20]);
+        // The last page keeps its window
+        assert_eq!(pager_pages(20, 20), vec![1, 18, 19, 20]);
 
-    /// A token this browser did not write is not a position in the
-    /// list: the list falls back to its first page instead of failing.
-    #[test]
-    fn a_damaged_cursor_token_is_refused() {
-        // Valid base64, but not a cursor payload
-        for token in ["", "!!!", "Zm9v"] {
-            assert!(
-                decode_list_cursor(token).is_none(),
-                "{token} must not decode into a cursor"
-            );
-        }
-        // The id is not a number
-        assert!(decode_list_cursor("f|u|x|1").is_none());
-        // The side and the tag are not known
-        assert!(decode_list_cursor("x|u|1|1").is_none());
-        assert!(decode_list_cursor("f|q|1|1").is_none());
-        // The value is missing
-        assert!(decode_list_cursor("f|u|1").is_none());
-    }
-
-    #[test]
-    fn a_cursor_of_another_sort_is_not_a_position_here() {
-        let updated = ProxyListCursor::Updated {
-            updated_at: 1,
-            id: 2,
-        };
-        assert!(ProxyListOrder::Updated.accepts_cursor(&updated));
-        assert!(!ProxyListOrder::Latency.accepts_cursor(&updated));
-        assert!(!ProxyListOrder::Speed.accepts_cursor(&updated));
-        assert!(!ProxyListOrder::Name.accepts_cursor(&updated));
-
-        // Both speed cursor variants are positions in the speed order:
-        // the unmeasured one is the tail of the order, and a cursor the
-        // order refused would silently restart the list at page one
-        // instead of paging from it
-        assert!(
-            ProxyListOrder::Speed.accepts_cursor(&ProxyListCursor::Speed {
-                speed_mbps: 9.9,
-                id: 14,
-            })
+        // The pages the pager leaves out become a gap
+        let entries = pager_entries(10, 20, "", 50);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, PagerEntry::Gap))
+                .count(),
+            2
         );
-        assert!(ProxyListOrder::Speed.accepts_cursor(&ProxyListCursor::SpeedUnmeasured { id: 14 }));
+        // A short list has no gap at all
+        assert!(
+            pager_entries(2, 3, "", 50)
+                .iter()
+                .all(|entry| matches!(entry, PagerEntry::Page(..)))
+        );
+    }
+
+    /// The page on screen is the one the pager marks as current, and the
+    /// page number is the one the link asks for.
+    #[test]
+    fn the_numbered_pager_marks_the_page_on_screen() {
+        let entries = pager_entries(2, 5, "", 50);
+        let current: Vec<i64> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                PagerEntry::Page(number, _, current) if *current => Some(*number),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(current, vec![2]);
     }
 
     #[test]
@@ -1640,7 +1549,11 @@ mod tests {
             total: 0,
             removed_count: 0,
             detached_count: 0,
-            nav_first: None,
+            page: 1,
+            pages: 1,
+            per_page: PAGE_SIZE,
+            page_sizes: page_size_options(PAGE_SIZE),
+            pager: Vec::new(),
             nav_prev: None,
             nav_next: None,
             f_statuses: Vec::new(),
@@ -1743,7 +1656,11 @@ mod tests {
                 total: 0,
                 removed_count: 0,
                 detached_count: 0,
-                nav_first: None,
+                page: 1,
+                pages: 1,
+                per_page: PAGE_SIZE,
+                page_sizes: page_size_options(PAGE_SIZE),
+                pager: Vec::new(),
                 nav_prev: None,
                 nav_next: None,
                 f_statuses,
@@ -1786,12 +1703,12 @@ mod tests {
             ("_csrf".to_string(), "t".to_string()),
             (
                 "view".to_string(),
-                "status=alive&status=quarantine&q=node%20one&cur=abc".to_string(),
+                "status=alive&status=quarantine&q=node%20one&page=2&per_page=25".to_string(),
             ),
         ];
         assert_eq!(
             list_view_target(&form),
-            "?status=alive&status=quarantine&q=node%20one&cur=abc"
+            "?status=alive&status=quarantine&q=node%20one&page=2&per_page=25"
         );
 
         // Unknown keys, a path-ish pair and a bare word do not survive
@@ -1805,10 +1722,11 @@ mod tests {
         assert_eq!(list_view_target(&[("_csrf".into(), "t".into())]), "");
     }
 
-    /// The page links carry the cursor and the filters of the current
-    /// view, so a filtered list stays filtered while it is paged.
+    /// The page links carry the page number, the page size and the
+    /// parameters of the current view, so a filtered list stays filtered
+    /// and keeps its page size while it is paged.
     #[test]
-    fn the_page_links_carry_the_cursor_and_the_filters() {
+    fn the_page_links_carry_the_page_size_and_the_filters() {
         let filter = ProxyListFilter {
             statuses: vec!["alive".into()],
             scheme: String::new(),
@@ -1825,32 +1743,59 @@ mod tests {
             "the filters and the sort travel with the link"
         );
 
-        let cursor = ProxyListCursor::Latency {
-            latency_ms: Some(30),
-            id: 5,
-        };
-        let link = list_page_link(&suffix, 25, Some(&cursor), ProxyListDirection::Forward);
+        let link = list_page_link(&suffix, 25, 3);
         assert!(
-            link.starts_with("/admin/proxies?per_page=25&cur="),
+            link.starts_with("/admin/proxies?page=3&per_page=25"),
             "{link}"
         );
         assert!(link.ends_with(&suffix), "{link}");
-        let token = link
-            .split("cur=")
-            .nth(1)
-            .and_then(|rest| rest.split('&').next())
-            .unwrap();
-        assert_eq!(
-            decode_list_cursor(token),
-            Some((cursor, ProxyListDirection::Forward)),
-            "the link must carry the cursor it was built from"
-        );
 
-        // The first page carries no cursor at all
-        assert_eq!(
-            list_page_link(&suffix, 25, None, ProxyListDirection::Forward),
-            format!("/admin/proxies?per_page=25{suffix}")
+        // Every page of the pager links to a page of the same view
+        for entry in pager_entries(3, 7, &suffix, 25) {
+            let PagerEntry::Page(number, link, _) = entry else {
+                continue;
+            };
+            assert!(link.contains(&format!("page={number}")), "{link}");
+            assert!(link.contains("per_page=25"), "{link}");
+            assert!(link.ends_with(&suffix), "{link}");
+        }
+    }
+
+    /// The page size the operator picked survives the view: the picker
+    /// offers the sizes of the panel and marks the one in use.
+    #[test]
+    fn the_page_size_picker_marks_the_size_in_use() {
+        let options = page_size_options(25);
+        assert!(options.contains(&(25, true)), "{options:?}");
+        assert!(options.contains(&(50, false)), "{options:?}");
+        // The default of the list is one of the offered sizes
+        assert!(
+            options.iter().any(|(size, _)| *size == PAGE_SIZE),
+            "{options:?}"
         );
+        // A size outside the offered ones is shown as the size in use
+        let options = page_size_options(7);
+        assert!(options.contains(&(7, true)), "{options:?}");
+        assert_eq!(options.len(), PAGE_SIZES.len() + 1, "{options:?}");
+    }
+
+    /// The page parameter of the query string is the page the list shows:
+    /// a page below the first one falls back to the first one, and a
+    /// value that is not a number is no page at all.
+    #[test]
+    fn the_page_parameter_of_the_query_is_read() {
+        use axum::extract::Query;
+
+        let page_of = |uri: &str| {
+            let uri: axum::http::Uri = uri.parse().expect("uri parses");
+            let Query(pairs) = Query::<QueryPairs>::try_from_uri(&uri).expect("query parses");
+            ListViewQuery::from_params(&pairs).page
+        };
+        assert_eq!(page_of("/admin/proxies"), 1);
+        assert_eq!(page_of("/admin/proxies?page=3"), 3);
+        assert_eq!(page_of("/admin/proxies?page=0"), 1);
+        assert_eq!(page_of("/admin/proxies?page=-2"), 1);
+        assert_eq!(page_of("/admin/proxies?page=abc"), 1);
     }
 
     /// The workspace `config/` directory with the gitignored GeoLite2 files

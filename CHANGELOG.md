@@ -171,6 +171,14 @@ are stamped when the batch is published.
 
 ### Fixed
 
+- The proxy browser keeps its filters and its page size while it is
+  paged. The filter form sent only the filter fields, so every filter
+  change fell back to the default page size, and the `page` parameter of
+  the URL was ignored: a hand-written link to page 3 showed page 1. The
+  page size now rides along with every filter change (a new filter
+  starts at the first page), the `page` parameter selects the page, and
+  every pager link carries the whole view — the page, the page size and
+  the filters — so a filtered list stays filtered while it is paged.
 - The T2 tunnel checks work again with meow-rs v0.30.0. The new release
   refuses a `PUT /configs` that adds, changes or removes the YAML
   `secret` ("changing the controller secret requires a restart"), and the
@@ -219,6 +227,13 @@ are stamped when the batch is published.
 
 ### Changed
 
+- The proxy browser pages by number instead of by cursor. The `cur`
+  parameter is gone: the pager shows the numbered pages of the list (the
+  first one, the last one and the window around the page on screen, with
+  a gap where the pages in between are left out), and the page is read
+  with `LIMIT`/`OFFSET` instead of seeking past a sort key. The default
+  order keeps its index (`idx_proxies_updated_at`), so the page read
+  stays a window into the table.
 - The default geo name template is now
   `"{flag} {egress_flag} {loc} · {speed} · {asn} {egress_asn} · {colo}"`.
   `{name}` is explicit-only: the original display name is inserted exactly

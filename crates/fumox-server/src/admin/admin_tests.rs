@@ -2804,12 +2804,30 @@ fn pagination_link(html: &str, rel: &str) -> Option<String> {
     Some(rest[..end].replace("&amp;", "&").replace("&#38;", "&"))
 }
 
-/// The proxy browser pages with a cursor instead of a page number: the
-/// links carry the sort key of the last row of the page, so the
-/// database seeks straight to the next one. Walking the whole list
-/// forwards and backwards must show every row exactly once.
+/// The href of the pager link to the given page.
+///
+/// The rendered HTML escapes the `&` of the query string, so the
+/// extracted href is unescaped before it is used as a request URI.
+fn pager_page_link(html: &str, page: i64) -> Option<String> {
+    let marker = format!("page={page}&per_page=");
+    let mut rest = html;
+    while let Some(at) = rest.find("href=\"") {
+        let after = &rest[at + "href=\"".len()..];
+        let end = after.find('"')?;
+        let href = after[..end].replace("&amp;", "&").replace("&#38;", "&");
+        if href.contains(&marker) {
+            return Some(href);
+        }
+        rest = &after[end..];
+    }
+    None
+}
+
+/// The proxy browser pages by number: the pager offers the numbered
+/// pages of the list, and every one of them shows its own window of
+/// the rows.
 #[tokio::test]
-async fn the_proxy_browser_pages_with_a_cursor() {
+async fn the_proxy_browser_pages_by_number() {
     let (_dir, state) = test_state(1000).await;
     let pool = state.pool.clone();
 
@@ -2847,48 +2865,122 @@ async fn the_proxy_browser_pages_with_a_cursor() {
         body_text(response).await
     }
 
-    // The first page holds the three newest rows and offers a way
-    // forward, but no way back
+    // Seven rows, three per page: three pages, the first one holds the
+    // three newest rows and no way back
     let first = fetch(&app, &cookie, "/admin/proxies?per_page=3").await;
     for index in [7, 6, 5] {
         assert!(first.contains(&format!("row-{index}")), "{first}");
     }
     assert!(!first.contains("row-4"), "{first}");
     assert!(pagination_link(&first, "prev").is_none(), "{first}");
-    let next = pagination_link(&first, "next").expect("the first page has a next page");
-    assert!(next.contains("per_page=3"), "{next}");
-    assert!(next.contains("cur="), "{next}");
+    // The pager offers the other pages of the list by number; the page
+    // on screen is text, not a link
+    for page in 2..=3 {
+        assert!(
+            pager_page_link(&first, page).is_some(),
+            "the pager must offer page {page}: {first}"
+        );
+    }
+    assert!(pager_page_link(&first, 1).is_none(), "{first}");
+    // The page on screen is marked as the current one
+    assert!(
+        first.contains("aria-current=\"page\""),
+        "the current page must be marked: {first}"
+    );
 
-    // The second page continues where the first one stopped: no row is
-    // shown twice and none is skipped
-    let second = fetch(&app, &cookie, &next).await;
+    // The second page holds the next three rows: no row is shown twice
+    // and none is skipped
+    let second = fetch(&app, &cookie, "/admin/proxies?page=2&per_page=3").await;
     for index in [4, 3, 2] {
         assert!(second.contains(&format!("row-{index}")), "{second}");
     }
     assert!(!second.contains("row-5"), "{second}");
-    assert!(pagination_link(&second, "prev").is_some(), "{second}");
-    let second_next = pagination_link(&second, "next").expect("the second page has a next page");
+    assert!(!second.contains("row-1"), "{second}");
 
     // The last page holds the oldest row and offers no way forward
-    let third = fetch(&app, &cookie, &second_next).await;
+    let third = fetch(&app, &cookie, "/admin/proxies?page=3&per_page=3").await;
     assert!(third.contains("row-1"), "{third}");
     assert!(!third.contains("row-2"), "{third}");
     assert!(pagination_link(&third, "next").is_none(), "{third}");
 
-    // Going back returns to the page the browser came from
-    let back = pagination_link(&third, "prev").expect("the last page has a previous page");
-    let again = fetch(&app, &cookie, &back).await;
-    for index in [4, 3, 2] {
-        assert!(again.contains(&format!("row-{index}")), "{again}");
-    }
-    assert!(!again.contains("row-1"), "{again}");
+    // A page behind the last one falls back to the last page instead of
+    // an empty table
+    let beyond = fetch(&app, &cookie, "/admin/proxies?page=9&per_page=3").await;
+    assert!(beyond.contains("row-1"), "{beyond}");
+    assert!(!beyond.contains("row-5"), "{beyond}");
+}
 
-    // A cursor of another sort is not a position in this one: the list
-    // falls back to the first page of the new sort instead of failing
-    let foreign = pagination_link(&first, "next").expect("a cursor to walk with");
-    let by_name = fetch(&app, &cookie, &format!("{foreign}&sort=name")).await;
-    assert!(by_name.contains("row-1"), "{by_name}");
-    assert!(!by_name.contains("row-7"), "{by_name}");
+/// The filters and the page size survive the paging: the numbered
+/// pager carries the whole view, and the filter panel keeps the page
+/// size the operator picked.
+#[tokio::test]
+async fn the_pager_keeps_the_filters_and_the_page_size() {
+    let (_dir, state) = test_state(1000).await;
+    let pool = state.pool.clone();
+
+    // Thirty alive rows and five unknown ones
+    for index in 1..=35 {
+        let status = if index <= 30 { "alive" } else { "unknown" };
+        insert_proxy_seeded(
+            &pool,
+            &format!("fp-filter-{index}"),
+            "vless",
+            &format!("row-{index}"),
+            status,
+            ProxySeed {
+                host: Some(format!("h{index}.example.com")),
+                created_at: Some(index * 10),
+                updated_at: Some(index * 10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let app = router(state);
+    let cookie = login(&app).await;
+
+    async fn fetch(app: &axum::Router, cookie: &str, uri: &str) -> String {
+        let response = app
+            .clone()
+            .oneshot(request("GET", uri, "", Some(cookie)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_text(response).await
+    }
+
+    // Thirty alive rows, twenty-five per page: two pages
+    let first = fetch(&app, &cookie, "/admin/proxies?status=alive&per_page=25").await;
+    assert!(first.contains("row-30"), "{first}");
+    assert!(first.contains("row-6"), "{first}");
+    assert!(!first.contains("row-5"), "{first}");
+    assert!(!first.contains("row-31"), "{first}");
+    // The filter stays active
+    assert!(
+        first.contains("value=\"alive\" id=\"st-alive\" checked"),
+        "the status filter must stay checked: {first}"
+    );
+
+    // The pager link carries the filter and the page size
+    let second_link = pager_page_link(&first, 2).expect("the pager offers page two");
+    assert!(second_link.contains("status=alive"), "{second_link}");
+    assert!(second_link.contains("per_page=25"), "{second_link}");
+
+    // The second page shows the rest of the filtered rows and nothing else
+    let second = fetch(&app, &cookie, &second_link).await;
+    assert!(second.contains("row-5"), "{second}");
+    assert!(second.contains("row-1"), "{second}");
+    assert!(!second.contains("row-6"), "{second}");
+    assert!(!second.contains("row-31"), "{second}");
+
+    // The filter panel keeps the page size, so a filter change does not
+    // fall back to the default page size
+    assert!(
+        second.contains("<option value=\"25\" selected>"),
+        "the page size must stay selected: {second}"
+    );
 }
 
 #[tokio::test]

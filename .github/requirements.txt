@@ -1,6 +1,6 @@
 attrs==26.1.0
-certifi==2026.10.23
-charset-normalizer==3.5.2
+certifi==2026.11.20
+charset-normalizer==3.5.3
 check-jsonschema==0.39.0
 click==8.5.1
 git-cliff==2.14.2
@@ -8,7 +8,7 @@ idna==3.20
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 pathspec==1.1.1
-PyYAML==6.0.3
+PyYAML==6.0.4
 referencing==0.37.0
 regress==2026.9.1
 requests==2.34.2

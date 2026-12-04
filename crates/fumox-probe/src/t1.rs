@@ -702,10 +702,11 @@ mod tests {
     }
 
     /// A handshake against a listener that never speaks runs into the
-    /// deadline. The clock is paused, so the two-second timeout is
-    /// virtual: the runtime advances it the moment nothing else is left
-    /// to do.
-    #[tokio::test(start_paused = true)]
+    /// deadline. The clock runs for real: with a paused clock the runtime
+    /// advances time while the loopback connect is still pending, so a
+    /// loaded machine sees the dial deadline fire before the handshake
+    /// starts. The generous connect deadline keeps the dial out of the way.
+    #[tokio::test]
     async fn tls_check_times_out_against_a_silent_listener() {
         let port = silent_listener().await;
         let result = run(
@@ -716,8 +717,8 @@ mod tests {
                 kind: CheckKind::Tls,
                 vetted: &["127.0.0.1".parse().unwrap()],
             },
-            Duration::from_secs(2),
-            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_millis(250),
         )
         .await;
         let error = result.expect_err("a silent listener cannot complete a handshake");

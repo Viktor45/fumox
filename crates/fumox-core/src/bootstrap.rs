@@ -73,6 +73,11 @@ mod tests {
 
     #[test]
     fn print_config_consumes_the_run_a_load_hands_out_the_config() {
+        // The loader reads the process environment, which the config tests
+        // mutate under this lock: without it a `FUMOX_*` variable another
+        // test sets for a moment fails this load.
+        let _guard = crate::config::env_mutex().lock();
+
         let dir = std::env::temp_dir().join(format!("fumox-bootstrap-{}", crate::models::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("app.toml");

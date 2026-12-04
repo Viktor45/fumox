@@ -2358,6 +2358,16 @@ mod defaults {
     }
 }
 
+/// Serializes every test that touches *or reads* the `FUMOX_*` environment:
+/// the process environment is shared by all test threads, so a variable one
+/// test sets is visible to every test that loads the configuration, in this
+/// module and in the other modules of this crate.
+#[cfg(test)]
+pub(crate) fn env_mutex() -> &'static std::sync::Mutex<()> {
+    static MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    MUTEX.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2501,14 +2511,6 @@ mod tests {
     fn missing_explicit_path_is_an_error() {
         let err = load_config_isolated(Some(Path::new("/nonexistent/app.toml"))).unwrap_err();
         assert!(matches!(err, crate::Error::Config(_)));
-    }
-
-    /// Serializes the tests that touch `FUMOX_CONFIG`: the process
-    /// environment is shared by every test thread, so two of them
-    /// manipulating the variable concurrently would race.
-    fn env_mutex() -> &'static std::sync::Mutex<()> {
-        static MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        MUTEX.get_or_init(|| std::sync::Mutex::new(()))
     }
 
     /// [`load_config`] with the process environment held still: a test that

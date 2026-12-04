@@ -25,6 +25,7 @@ config/meow.yaml
 *.db
 *.db-wal
 *.db-shm
+*.db-migrate.lock
 
 # Local environment (docker compose), may carry the admin token
 .env
@@ -59,3 +60,4 @@ test2.txt
 test-sing.txt
 test-sing2.txt
 .zcodeignore
+

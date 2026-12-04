@@ -733,8 +733,17 @@ async fn probe_queued_checks(ctx: Arc<Context>, cycle: Arc<Cycle>) -> anyhow::Re
     Ok(checked)
 }
 
+/// How many cycles a proxy sits out of the random sample after a check:
+/// the recency floor [`proxies::select_t1_candidates`] applies, in cycles
+/// so a long cycle never gets a short floor. A pool smaller than the
+/// quota would otherwise be re-checked in full every cycle, and the rows
+/// it re-judges are exactly the ones the T2 batch drops (see
+/// [`probe_t2_batch`]).
+const T1_RECHECK_CYCLES: u64 = 10;
+
 /// Probe a random sample of `unknown`/`alive` proxies, minus the rows
-/// `already_checked` covered earlier this cycle (see [`run_cycle`]).
+/// `already_checked` covered earlier this cycle (see [`run_cycle`]) and
+/// minus the rows checked within the last [`T1_RECHECK_CYCLES`] cycles.
 /// Dropping the overlap simply leaves the sample slightly smaller.
 /// Returns the rows it gave a verdict: the hand-off the T2 batch of the
 /// same cycle skips (see [`probe_t2_batch`]).
@@ -744,7 +753,15 @@ async fn probe_t1_sample(
     cycle: Arc<Cycle>,
 ) -> anyhow::Result<LaneOutcome> {
     let quota = cycle.coverage.take(ctx.config.probe.sample_size as usize);
-    let candidates = proxies::select_t1_candidates(&ctx.pool, as_limit(quota)).await?;
+    let floor = ctx
+        .config
+        .probe
+        .cycle_interval_secs
+        .max(1)
+        .saturating_mul(T1_RECHECK_CYCLES);
+    let checked_before = now_ts().saturating_sub(i64::try_from(floor).unwrap_or(i64::MAX));
+    let candidates =
+        proxies::select_t1_candidates(&ctx.pool, as_limit(quota), checked_before).await?;
     if candidates.is_empty() {
         return Ok(LaneOutcome::empty());
     }
@@ -2929,9 +2946,10 @@ async fn speed_plan(
 /// verdict this cycle (see [`run_cycle`]); those rows are dropped, a dead
 /// one drawn by two lanes would otherwise collect one `fail_count` step
 /// from each and quarantine in half the cycles `fail_limit` promises.
-/// Dropping the overlap leaves the recency-prioritized batch slightly
-/// smaller; the dropped rows are the head of the next cycle's batch
-/// anyway.
+/// The batch over-selects by the hand-off size before dropping them, so
+/// the quota survives the overlap: without the refill the rows at the
+/// head of the recency queue — the ones the T1 sample keeps drawing —
+/// were dropped cycle after cycle and never reached the engine at all.
 ///
 /// Success is strict: only a tunnel that came up *and* answered with a
 /// measured `delay` counts. A meow-rs outage is *not* charged to the
@@ -2957,12 +2975,15 @@ async fn probe_t2_batch(
     }
 
     let quota = cycle.tunnel.take(ctx.config.probe.sample_size as usize);
-    let rows = proxies::select_t2_candidates(&ctx.pool, as_limit(quota)).await?;
     let covered: std::collections::HashSet<i64> = already_checked.iter().copied().collect();
-    let rows: Vec<proxies::ProxyRow> = rows
+    // At most `covered.len()` of the selected rows can be dropped, so
+    // reading that many extra rows keeps the batch at its quota
+    let rows = proxies::select_t2_candidates(&ctx.pool, as_limit(quota + covered.len())).await?;
+    let mut rows: Vec<proxies::ProxyRow> = rows
         .into_iter()
         .filter(|row| !covered.contains(&row.id))
         .collect();
+    rows.truncate(quota);
     // The core mapping is the authority on what meow-rs can tunnel: a
     // scheme it cannot express has no T2 verdict at all, and vetting such
     // a row would charge it for a check that could never run

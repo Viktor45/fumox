@@ -1630,7 +1630,7 @@ async fn reset_status_clears_the_t2_block_and_queues_a_check() {
         .map(|c| c.id)
         .collect();
     assert_eq!(queued, vec![id], "the reset row is queued for a check");
-    let sampled: Vec<i64> = select_t1_candidates(&pool, 100)
+    let sampled: Vec<i64> = select_t1_candidates(&pool, 100, i64::MAX)
         .await
         .unwrap()
         .iter()
@@ -1814,7 +1814,7 @@ async fn reset_status_refuses_a_row_no_probe_lane_can_reach() {
     assert_eq!(pending, 0);
     for id in [unlinked, tuic, tuic_unknown, mieru_unknown] {
         assert!(
-            !select_t1_candidates(&pool, 100)
+            !select_t1_candidates(&pool, 100, i64::MAX)
                 .await
                 .unwrap()
                 .iter()
@@ -2674,7 +2674,7 @@ async fn t1_candidates_skip_unprobeable_unlinked_and_quarantined() {
         .await
         .unwrap();
 
-    let candidates = select_t1_candidates(&pool, 100).await.unwrap();
+    let candidates = select_t1_candidates(&pool, 100, i64::MAX).await.unwrap();
     let ids: Vec<i64> = candidates.iter().map(|c| c.id).collect();
     assert_eq!(ids, vec![vless]);
     for excluded in [hysteria2, tuic, mieru, quarantined, unlinked] {
@@ -2696,13 +2696,45 @@ async fn t1_candidates_skip_proxies_with_recent_t2_failure() {
         .await
         .unwrap();
 
-    let ids: Vec<i64> = select_t1_candidates(&pool, 100)
+    let ids: Vec<i64> = select_t1_candidates(&pool, 100, i64::MAX)
         .await
         .unwrap()
         .iter()
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, vec![clean]);
+}
+
+/// The recency floor: a proxy checked after the cutoff is left for a later
+/// cycle, so a pool smaller than the quota is not re-checked in full every
+/// cycle. A row that was never checked keeps its NULL stamp and stays
+/// eligible however recent the cutoff is.
+#[tokio::test]
+async fn t1_candidates_skip_proxies_checked_after_the_cutoff() {
+    let (_dir, pool) = temp_pool().await;
+    let never = seed_proxy(&pool, "vless", "never.example.com").await;
+    let fresh = seed_proxy(&pool, "vless", "fresh.example.com").await;
+    let stale = seed_proxy(&pool, "vless", "stale.example.com").await;
+
+    for (id, at) in [(fresh, 5_000), (stale, 900)] {
+        sqlx::query("UPDATE proxies SET last_checked_at = ? WHERE id = ?")
+            .bind(at)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let mut ids: Vec<i64> = select_t1_candidates(&pool, 100, 1_000)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    ids.sort_unstable();
+    let mut expected = vec![never, stale];
+    expected.sort_unstable();
+    assert_eq!(ids, expected, "only the fresh row sits out this cycle");
 }
 
 /// A T1-side failure must not stamp `last_t2_failed_at`: a closed
@@ -2743,7 +2775,7 @@ async fn t2_block_clears_on_next_t2_success_only() {
         .await
         .unwrap();
 
-    let blocked_ids: Vec<i64> = select_t1_candidates(&pool, 100)
+    let blocked_ids: Vec<i64> = select_t1_candidates(&pool, 100, i64::MAX)
         .await
         .unwrap()
         .iter()
@@ -2762,7 +2794,7 @@ async fn t2_block_clears_on_next_t2_success_only() {
         Some(1_000),
         "a T1 success must not clear last_t2_failed_at"
     );
-    let still_blocked: Vec<i64> = select_t1_candidates(&pool, 100)
+    let still_blocked: Vec<i64> = select_t1_candidates(&pool, 100, i64::MAX)
         .await
         .unwrap()
         .iter()
@@ -3187,7 +3219,7 @@ async fn t1_windowed_sample_fills_quota_and_covers_the_pool() {
 
     let mut seen = std::collections::HashSet::new();
     for _ in 0..400 {
-        let drawn = select_t1_candidates(&pool, limit).await.unwrap();
+        let drawn = select_t1_candidates(&pool, limit, i64::MAX).await.unwrap();
         assert_eq!(drawn.len(), limit as usize, "quota filled every cycle");
         let batch: std::collections::HashSet<i64> = drawn.iter().map(|c| c.id).collect();
         assert_eq!(batch.len(), limit as usize, "no duplicate within a draw");
@@ -3232,7 +3264,7 @@ async fn t1_windowed_sample_matches_full_pool_eligibility_below_the_window() {
         .unwrap();
 
     // limit 10 → window 40, above the whole row count: full-pool draw
-    let mut drawn: Vec<i64> = select_t1_candidates(&pool, 10)
+    let mut drawn: Vec<i64> = select_t1_candidates(&pool, 10, i64::MAX)
         .await
         .unwrap()
         .iter()

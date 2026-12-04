@@ -1155,6 +1155,14 @@ async fn t1_cycle_promotes_live_proxy_and_quarantines_dead_one() {
     assert_eq!(row.status, "unknown");
     assert_eq!(row.fail_count, 1);
 
+    // The recency floor keeps a just-checked row out of the following
+    // cycles, so age the stamps: cycle 2 stands for the first cycle past
+    // the floor
+    sqlx::query("UPDATE proxies SET last_checked_at = last_checked_at - 3600")
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // Cycle 2: fail limit reached → quarantine with a scheduled second
     // chance exactly 24h out (zero spread configured)
     run_cycle(ctx.clone()).await.unwrap();
@@ -1166,7 +1174,7 @@ async fn t1_cycle_promotes_live_proxy_and_quarantines_dead_one() {
     assert_eq!(row.ladder_step, 0);
 
     // The live proxy stays in the T1 sample (`alive` is eligible, no T2
-    // block), so every cycle adds one successful T1
+    // block), so the second cycle adds one more successful T1
     let row = proxies::get_by_id(&pool, live).await.unwrap().unwrap();
     assert_eq!(row.status, "alive");
     let ok_count = count_probe_results(&pool, live, None, Some(true)).await;
@@ -2023,6 +2031,56 @@ async fn t1_sample_and_t2_batch_do_not_double_charge_a_cycle() {
         "the T2 batch must skip the row the T1 sample just judged"
     );
     assert_eq!(count_probe_results(&pool, id, Some("tcp"), None).await, 1);
+}
+
+/// The hand-off must not shrink the batch below its quota: the rows at
+/// the head of the recency queue are exactly the ones the T1 sample
+/// draws, so a batch that only lost rows left them unverified cycle after
+/// cycle (the T2 stamp never moved and they stayed at the head).
+#[tokio::test]
+async fn t2_batch_is_refilled_after_the_hand_off() {
+    let (_dir, pool) = temp_pool().await;
+
+    // The engine answers, and every delay check fails, so a T2 verdict is
+    // journaled as `t2`
+    let meow_addr = spawn_mock_meow(|| async {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"message":"invalid credential"})),
+        )
+    })
+    .await;
+
+    let port = closed_loopback_port().await;
+    // Both rows are `alive` with no T2 stamp, so the id order puts the
+    // first one at the head of the queue the hand-off then drops
+    let judged = seed_proxy(&pool, "vless", "127.0.0.1", port, "alive").await;
+    let next = seed_proxy(&pool, "vless", "127.0.0.1", port, "alive").await;
+
+    let (_dir, mut config) = test_config_with_dir(2, &meow_addr);
+    // One check per cycle: without the refill the dropped head row would
+    // leave the batch empty
+    config.probe.sample_size = 1;
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let cycle = test_cycle(&ctx.config);
+    let outcome = probe_t2_batch(ctx, &[judged], cycle).await.unwrap();
+
+    assert_eq!(
+        count_probe_results(&pool, judged, Some("t2"), None).await,
+        0,
+        "the row the T1 sample judged must stay out of the batch"
+    );
+    assert_eq!(
+        count_probe_results(&pool, next, Some("t2"), None).await,
+        1,
+        "the batch must be refilled with the next row of the queue"
+    );
+    assert_eq!(outcome.checked, 1, "the quota is spent, not lost");
 }
 
 /// The refusal counters must stay apart from the engine-fault counters: a

@@ -2561,7 +2561,8 @@ pub const T1_EXCLUDED_SCHEMES: &[&str] = &["hysteria2", "tuic", "mieru"];
 /// in order, wherever the fragment sits in the statement. The
 /// T2-suppression guard (`last_t2_failed_at IS NULL`) is deliberately
 /// not part of it: the priority enqueue does not apply that guard, the
-/// select lanes add it explicitly on top.
+/// select lanes add it explicitly on top, and the random sample adds its
+/// recency floor the same way.
 pub(crate) fn t1_lane_predicate(statuses: &str) -> String {
     let excluded = vec!["?"; T1_EXCLUDED_SCHEMES.len()].join(", ");
     format!(
@@ -2789,18 +2790,32 @@ where
 /// T2-blocked (`last_t2_failed_at IS NULL`, this lane's explicit
 /// addition to the shared candidate predicate).
 ///
+/// `checked_before` is the lane's recency floor: a row checked after that
+/// moment is left for a later cycle, so a pool smaller than the quota is
+/// not re-checked in full every cycle. A NULL stamp (never checked) always
+/// stays eligible; the priority queue and the quarantine lanes keep their
+/// own schedules and do not apply the floor.
+///
 /// The sample comes from [`select_window_sample`]: a bounded window of
 /// the eligible pool, anchored in the eligible rows' own id range,
 /// shuffled down to `limit`.
-pub async fn select_t1_candidates(pool: &DbPool, limit: u32) -> crate::Result<Vec<T1Candidate>> {
+pub async fn select_t1_candidates(
+    pool: &DbPool,
+    limit: u32,
+    checked_before: i64,
+) -> crate::Result<Vec<T1Candidate>> {
     let predicate = format!(
-        "{} AND p.last_t2_failed_at IS NULL",
+        "{} AND p.last_t2_failed_at IS NULL
+           AND (p.last_checked_at IS NULL OR p.last_checked_at <= ?)",
         t1_lane_predicate("p.status IN ('unknown', 'alive')")
     );
-    let binds: Vec<SelectorBind> = T1_EXCLUDED_SCHEMES
+    let mut binds: Vec<SelectorBind> = T1_EXCLUDED_SCHEMES
         .iter()
         .map(|scheme| SelectorBind::Text(scheme))
         .collect();
+    // The floor binds after the excluded schemes, the order the predicate
+    // above lists its placeholders in
+    binds.push(SelectorBind::Int(checked_before));
     select_window_sample(
         pool,
         "p.id, p.scheme, p.host, p.port, p.params",

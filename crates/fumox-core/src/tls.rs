@@ -15,6 +15,10 @@ use std::sync::OnceLock;
 ///
 /// reqwest panics when a client is built before a provider is installed, so
 /// every client construction calls this first.
+// rustls 0.23.48 deprecated the ring provider over its lack of post-quantum
+// support; the alternative is aws-lc-rs, which the workspace deliberately
+// does not carry (see the root Cargo.toml).
+#[allow(deprecated)]
 pub fn install_crypto_provider() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {

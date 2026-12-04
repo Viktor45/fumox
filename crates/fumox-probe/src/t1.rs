@@ -77,6 +77,9 @@ pub fn check_kind(scheme: Scheme, entry: &ProxyEntry) -> CheckKind {
 /// versions, so the builder error cannot happen in practice, but that
 /// fact lives in the provider's runtime data, not in the types, so the
 /// error is propagated instead of unwrapped here.
+// The ring provider is deprecated in rustls 0.23.48 (no post-quantum
+// support); the workspace pins it and does not carry aws-lc-rs.
+#[allow(deprecated)]
 fn tls_connector() -> Result<&'static TlsConnector, String> {
     static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
     CONNECTOR
@@ -557,6 +560,7 @@ mod tests {
 
     /// A TLS listener with a self-signed certificate, and the slot that
     /// receives the SNI the client presented.
+    #[allow(deprecated)] // the pinned ring provider, see `tls_connector`
     async fn tls_listener() -> (u16, Arc<Mutex<Option<String>>>) {
         let seen = Arc::new(Mutex::new(None));
         let provider = Arc::new(rustls::crypto::ring::default_provider());

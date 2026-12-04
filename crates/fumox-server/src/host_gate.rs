@@ -503,7 +503,12 @@ mod tests {
 
     fn host(value: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
-        h.insert(header::HOST, value.parse().unwrap());
+        // `from_bytes`, not `parse`: http 1.6 refuses a non-ASCII string, and
+        // a request delivers bytes, so the malformed-host cases need this.
+        h.insert(
+            header::HOST,
+            HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+        );
         h
     }
 

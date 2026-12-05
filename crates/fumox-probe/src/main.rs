@@ -729,7 +729,7 @@ async fn probe_queued_checks(ctx: Arc<Context>, cycle: Arc<Cycle>) -> anyhow::Re
     }
     let ids: Vec<i64> = candidates.iter().map(|c| c.id).collect();
     probe_repo::claim_checks(&ctx.pool, &ids).await?;
-    let mut checked = run_t1_checks(ctx, candidates, cycle, T1Lane::Regular).await?;
+    let mut checked = run_t1_checks(ctx, candidates, cycle).await?;
     checked.claimed = ids;
     Ok(checked)
 }
@@ -774,7 +774,7 @@ async fn probe_t1_sample(
     if candidates.is_empty() {
         return Ok(LaneOutcome::empty());
     }
-    run_t1_checks(ctx, candidates, cycle, T1Lane::Regular).await
+    run_t1_checks(ctx, candidates, cycle).await
 }
 
 /// Upper bound of an externally sourced reason in a log line or a journal
@@ -823,8 +823,8 @@ fn second_chance_bounds(probe: &fumox_core::config::ProbeConfig) -> (i64, i64) {
 }
 
 /// The fields of a candidate row the shared T1 pipeline reads: the queue
-/// lane, the random sample and the quarantine recheck keep their row
-/// types and share the pipeline (see [`run_t1_checks`]).
+/// lane and the random sample keep their row types and share the pipeline
+/// (see [`run_t1_checks`]).
 trait T1Source {
     fn probe_id(&self) -> i64;
     fn probe_scheme(&self) -> &str;
@@ -833,11 +833,6 @@ trait T1Source {
     /// The entry the stored columns describe; `Err` when the stored
     /// parameters do not parse.
     fn probe_entry(&self) -> fumox_core::Result<ProxyEntry>;
-    /// The quarantine ladder step the row waits on; `None` outside the
-    /// quarantine lane.
-    fn ladder_step(&self) -> Option<i64> {
-        None
-    }
 }
 
 impl T1Source for proxies::T1Candidate {
@@ -858,75 +853,16 @@ impl T1Source for proxies::T1Candidate {
     }
 }
 
-impl T1Source for proxies::DueQuarantine {
-    fn probe_id(&self) -> i64 {
-        self.id
-    }
-    fn probe_scheme(&self) -> &str {
-        &self.scheme
-    }
-    fn probe_host(&self) -> &str {
-        &self.host
-    }
-    fn probe_port(&self) -> i64 {
-        self.port
-    }
-    fn probe_entry(&self) -> fumox_core::Result<ProxyEntry> {
-        self.to_entry()
-    }
-    fn ladder_step(&self) -> Option<i64> {
-        Some(self.ladder_step)
-    }
-}
-
-/// Which T1 lane a batch belongs to: names the aggregated refusal line and
-/// picks the failure handler and the skip-warning wording.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum T1Lane {
-    /// The coverage lanes (priority queue, random sample): a failure
-    /// charges the regular fail ladder.
-    Regular,
-    /// The quarantine recheck: a failure advances the recheck ladder step
-    /// the row sits on.
-    Quarantine,
-}
-
-impl T1Lane {
-    fn refusals_lane(self) -> &'static str {
-        match self {
-            T1Lane::Regular => "T1",
-            T1Lane::Quarantine => "quarantine recheck",
-        }
-    }
-
-    /// What happens to a row this lane skips (an unknown scheme, an
-    /// out-of-range port, unparseable parameters): on the quarantine lane
-    /// the skip is a failed recheck, the row can never converge otherwise,
-    /// so the ladder advances; on the regular lanes a skipped row simply
-    /// stays due.
-    fn skip_note(self) -> &'static str {
-        match self {
-            T1Lane::Regular => "the row stays due and is retried every cycle",
-            T1Lane::Quarantine => {
-                "the recheck ladder advances, removal after the last configured step"
-            }
-        }
-    }
-}
-
 /// Run concurrent T1 checks for the candidates and apply each outcome to
-/// the lifecycle. The shared body of the three T1 lanes: parse and port
+/// the lifecycle. The shared body of the two T1 lanes: parse and port
 /// gates, the check kind, the vetting pass, the spawned checks and the
-/// counters are written once here; the lanes differ in their row types
-/// and in the failure handler (see [`T1Lane`]). Returns the verdict count
-/// plus the ids of every row a verdict was produced for, vet-refused rows
-/// included and on the quarantine lane also the gate skips (whose skip is
-/// a failed recheck; on the regular lanes a skipped row stays due).
+/// counters are written once here. Returns the verdict count plus the ids
+/// of every row a verdict was produced for, vet-refused rows included; a
+/// row the gates skip stays due and is not counted.
 async fn run_t1_checks<R: T1Source + Send + Sync + 'static>(
     ctx: Arc<Context>,
     candidates: Vec<R>,
     cycle: Arc<Cycle>,
-    lane: T1Lane,
 ) -> anyhow::Result<LaneOutcome> {
     let semaphore = Arc::new(Semaphore::new(ctx.config.probe.concurrency.max(1)));
     // Parse and port gates first, so the vetting pass below only covers
@@ -934,13 +870,12 @@ async fn run_t1_checks<R: T1Source + Send + Sync + 'static>(
     let T1Gated {
         ready,
         mut checked_ids,
-        rejected,
-    } = gate_t1_candidates(&ctx, candidates, lane).await;
+    } = gate_t1_candidates(candidates);
     let (mut tasks, blocked, refusals) =
-        spawn_t1_checks(ctx, cycle, lane, semaphore, ready, &mut checked_ids).await;
+        spawn_t1_checks(ctx, cycle, semaphore, ready, &mut checked_ids).await;
     // A task that ran returns the id it judged; a task the budget deferred
     // returns nothing and is counted apart (no verdict, no charge)
-    let mut checked = blocked + rejected;
+    let mut checked = blocked;
     let mut deferred = 0usize;
     while let Some(result) = tasks.join_next().await {
         match result {
@@ -952,7 +887,7 @@ async fn run_t1_checks<R: T1Source + Send + Sync + 'static>(
             Err(error) => tracing::warn!(%error, "T1 check task panicked"),
         }
     }
-    log_refusals(lane.refusals_lane(), blocked, &refusals);
+    log_refusals("T1", blocked, &refusals);
     Ok(LaneOutcome {
         checked,
         blocked,
@@ -962,20 +897,14 @@ async fn run_t1_checks<R: T1Source + Send + Sync + 'static>(
     })
 }
 
-/// The rows of one T1 batch that passed the parse and port gates, plus
-/// the verdicts the gates themselves produced: on the quarantine lane a
-/// skip is a failed recheck and counts into the hand-off (see
-/// [`run_t1_checks`]).
+/// The rows of one T1 batch that passed the parse and port gates.
 struct T1Gated<R> {
     /// The rows that can be dialed: the candidate, its check kind, the
     /// clamped port and the SNI the handshake presents.
     ready: Vec<(R, t1::CheckKind, u16, Option<String>)>,
-    /// Ids of the rows a verdict was produced for so far: gate skips, vet
-    /// refusals, judged rows (see [`run_t1_checks`]).
+    /// Ids of the rows a verdict was produced for so far: vet refusals and
+    /// judged rows (see [`run_t1_checks`]).
     checked_ids: Vec<i64>,
-    /// How many quarantine-lane skips there are; a regular-lane skip is
-    /// no verdict.
-    rejected: usize,
 }
 
 impl<R> T1Gated<R> {
@@ -983,43 +912,20 @@ impl<R> T1Gated<R> {
         Self {
             ready: Vec::new(),
             checked_ids: Vec::new(),
-            rejected: 0,
-        }
-    }
-
-    /// Journal one gate skip on the quarantine lane, where the skip is a
-    /// failed recheck; a regular-lane skip stays due and is not counted.
-    async fn skip(
-        &mut self,
-        ctx: &Context,
-        id: i64,
-        ladder_step: Option<i64>,
-        lane: T1Lane,
-        reason: &str,
-    ) {
-        if let T1Lane::Quarantine = lane {
-            reject_unverifiable_quarantine_row(ctx, id, ladder_step.unwrap_or(0), reason).await;
-            self.rejected += 1;
-            self.checked_ids.push(id);
         }
     }
 }
 
 /// Apply the parse and port gates to every candidate: a skipped row gets
-/// a warn line naming the next step, and on the quarantine lane the skip
-/// is a journaled failed recheck.
-async fn gate_t1_candidates<R: T1Source>(
-    ctx: &Context,
-    candidates: Vec<R>,
-    lane: T1Lane,
-) -> T1Gated<R> {
+/// a warn line naming the next step and stays due.
+fn gate_t1_candidates<R: T1Source>(candidates: Vec<R>) -> T1Gated<R> {
     let mut gated = T1Gated::new();
     for candidate in candidates {
         let id = candidate.probe_id();
         let (scheme, port, entry) = match gate_t1_row(&candidate) {
             Ok(parts) => parts,
             Err(skip) => {
-                report_gate_skip(&mut gated, ctx, id, &candidate, lane, skip).await;
+                warn_gate_skip(id, &skip);
                 continue;
             }
         };
@@ -1040,18 +946,6 @@ enum GateSkip {
     UnparseableParameters,
 }
 
-impl GateSkip {
-    fn reason(&self) -> String {
-        match self {
-            GateSkip::UnknownScheme(scheme) => {
-                format!("unknown scheme: {}", sanitize_reason(scheme))
-            }
-            GateSkip::PortOutOfRange(port) => format!("port out of range: {port}"),
-            GateSkip::UnparseableParameters => "stored parameters do not parse".to_string(),
-        }
-    }
-}
-
 /// Apply the parse and port gates to one candidate: `Ok` carries the
 /// scheme, the clamped port and the parsed entry; `Err` names the gate
 /// that refused the row.
@@ -1068,51 +962,41 @@ fn gate_t1_row<R: T1Source>(candidate: &R) -> Result<(Scheme, u16, ProxyEntry), 
     Ok((scheme, port, entry))
 }
 
-/// Report one gate skip with its lane-specific note, and journal it on
-/// the quarantine lane where the skip is a failed recheck (see
-/// [`T1Gated::skip`]).
-async fn report_gate_skip<R: T1Source>(
-    gated: &mut T1Gated<R>,
-    ctx: &Context,
-    id: i64,
-    candidate: &R,
-    lane: T1Lane,
-    skip: GateSkip,
-) {
-    warn_gate_skip(id, lane.skip_note(), &skip);
-    let reason = skip.reason();
-    gated
-        .skip(ctx, id, candidate.ladder_step(), lane, &reason)
-        .await;
-}
-
-fn warn_gate_skip(id: i64, note: &'static str, skip: &GateSkip) {
+/// Report one gate skip: the row cannot be dialed, it stays due and is
+/// retried every cycle.
+fn warn_gate_skip(id: i64, skip: &GateSkip) {
     match skip {
         GateSkip::UnknownScheme(scheme) => {
             tracing::warn!(
                 id,
                 scheme = %sanitize_reason(scheme),
-                "unknown scheme, skipped; {note}"
+                "unknown scheme, skipped; the row stays due and is retried every cycle"
             );
         }
         GateSkip::PortOutOfRange(port) => {
-            tracing::warn!(id, port, "port out of range, skipped; {note}");
+            tracing::warn!(
+                id,
+                port,
+                "port out of range, skipped; the row stays due and is retried every cycle"
+            );
         }
         GateSkip::UnparseableParameters => {
-            tracing::warn!(id, "stored parameters do not parse, skipped; {note}");
+            tracing::warn!(
+                id,
+                "stored parameters do not parse, skipped; the row stays due and is retried every cycle"
+            );
         }
     }
 }
 
 /// Vet the dial hosts of a gated T1 batch and spawn one check task per
-/// vet-passed row. A vet refusal is journaled as a failed check on the
-/// lane's own ladder (see [`apply_t1_vet_block`]) and its id joins the
-/// hand-off. Returns the tasks, the refusal count and the aggregated
-/// refusal reasons (see [`log_refusals`]).
+/// vet-passed row. A vet refusal is journaled as a failed check (see
+/// [`apply_vet_block`]) and its id joins the hand-off. Returns the tasks,
+/// the refusal count and the aggregated refusal reasons (see
+/// [`log_refusals`]).
 async fn spawn_t1_checks<R: T1Source + Send + Sync + 'static>(
     ctx: Arc<Context>,
     cycle: Arc<Cycle>,
-    lane: T1Lane,
     semaphore: Arc<Semaphore>,
     ready: Vec<(R, t1::CheckKind, u16, Option<String>)>,
     checked_ids: &mut Vec<i64>,
@@ -1140,28 +1024,17 @@ async fn spawn_t1_checks<R: T1Source + Send + Sync + 'static>(
                 // one aggregated warning below
                 let reason = sanitize_reason(&reason);
                 tracing::debug!(
-                    lane = lane.refusals_lane(),
                     id,
                     %reason,
                     "probe target blocked by the private-address policy, journaled as a failed check"
                 );
                 *refusals.entry(reason.clone()).or_insert(0) += 1;
-                apply_t1_vet_block(
-                    &ctx,
-                    id,
-                    kind.as_str(),
-                    candidate.ladder_step().unwrap_or(0),
-                    &reason,
-                    lane,
-                )
-                .await;
+                apply_vet_block(&ctx, id, kind.as_str(), &reason).await;
                 checked_ids.push(id);
                 blocked += 1;
                 continue;
             }
         };
-        let step = candidate.ladder_step();
-        let delays = ctx.config.probe.recheck_delays_secs.clone();
         let (ctx, semaphore) = (ctx.clone(), semaphore.clone());
         let budget = cycle.budget.clone();
         tasks.spawn(async move {
@@ -1185,41 +1058,11 @@ async fn spawn_t1_checks<R: T1Source + Send + Sync + 'static>(
                 kind,
                 vetted: &vetted,
             };
-            run_t1_lane_check(&ctx, id, &target, step.unwrap_or(0), &delays, lane).await;
+            perform_t1_check(&ctx, id, &target).await;
             Some(id)
         });
     }
     (tasks, blocked, refusals)
-}
-
-async fn run_t1_lane_check(
-    ctx: &Context,
-    id: i64,
-    target: &t1::Target<'_>,
-    step: i64,
-    delays: &[i64],
-    lane: T1Lane,
-) {
-    match lane {
-        T1Lane::Regular => perform_t1_check(ctx, id, target).await,
-        T1Lane::Quarantine => perform_quarantine_check(ctx, id, target, step, delays).await,
-    }
-}
-
-/// Apply a vet refusal on the lane's own ladder: a failed regular check,
-/// or an advanced recheck ladder on the quarantine lane.
-async fn apply_t1_vet_block(
-    ctx: &Context,
-    id: i64,
-    probe_kind: &str,
-    step: i64,
-    reason: &str,
-    lane: T1Lane,
-) {
-    match lane {
-        T1Lane::Regular => apply_vet_block(ctx, id, probe_kind, reason).await,
-        T1Lane::Quarantine => apply_quarantine_vet_block(ctx, id, probe_kind, step, reason).await,
-    }
 }
 
 /// Report the private-address refusals of one batch in a single line: a
@@ -1458,48 +1301,36 @@ async fn apply_regular_failure(ctx: &Context, id: i64, now: i64) {
 
 /// Re-check quarantined proxies whose scheduled moment has arrived.
 ///
-/// Two lanes: [`proxies::T2_REVIVAL_SCHEMES`] rows revive via the meow-rs
-/// tunnel check ([`revive_quarantined_via_t2`]), a T1 connect cannot
-/// succeed against a QUIC port; everything else walks the shared T1
-/// pipeline (see [`run_t1_checks`]). Returns the counters of both lanes
-/// plus the ids every verdict was produced for, the hand-off the T1 and
-/// T2 lanes of the same cycle skip (see [`run_cycle`]).
+/// Every due row goes through the meow-rs tunnel check
+/// ([`revive_quarantined_via_t2`]): a T1 connect cannot see the tunnel, so
+/// a recheck that only proves the port answers revives a tunnel-dead proxy
+/// and resets the ladder it sits on. Returns the counters of the lane plus
+/// the ids every verdict was produced for, the hand-off the T1 and T2
+/// lanes of the same cycle skip (see [`run_cycle`]).
 async fn probe_due_quarantine(
     ctx: Arc<Context>,
     now: i64,
     cycle: Arc<Cycle>,
 ) -> anyhow::Result<LaneOutcome> {
-    // First lane of the tunnel group: half the quota, so the regular T2
-    // batch of the cycle still gets a share
-    let revival_quota = cycle
-        .tunnel
-        .take_first(ctx.config.probe.sample_size as usize);
-    let t2_due = proxies::select_due_quarantine_t2(&ctx.pool, now, as_limit(revival_quota)).await?;
-    let revived = revive_quarantined_via_t2(ctx.clone(), t2_due, cycle.clone()).await?;
-    // The recheck ladder has its own quota: the quarantine drain is what
-    // the admin panel reports and must not compete with the coverage lanes
-    let recheck_quota = cycle.quarantine.take(ctx.config.probe.sample_size as usize);
-    let due = proxies::select_due_quarantine(&ctx.pool, now, as_limit(recheck_quota)).await?;
-    let rechecked = run_t1_checks(ctx, due, cycle, T1Lane::Quarantine).await?;
-    let mut claimed = rechecked.claimed;
-    claimed.extend_from_slice(&revived.claimed);
-    Ok(LaneOutcome {
-        checked: rechecked.checked + revived.checked,
-        blocked: rechecked.blocked + revived.blocked,
-        engine_faults: rechecked.engine_faults + revived.engine_faults,
-        deferred: rechecked.deferred + revived.deferred,
-        claimed,
-    })
+    // The quarantine drain has its own quota: it is what the admin panel
+    // reports and must not compete with the coverage lanes
+    let quota = cycle.quarantine.take(ctx.config.probe.sample_size as usize);
+    let due = proxies::select_due_quarantine(&ctx.pool, now, as_limit(quota)).await?;
+    revive_quarantined_via_t2(ctx, due, cycle).await
 }
 
-/// T2 revival lane for the quarantined rows T1 cannot judge
-/// ([`proxies::T2_REVIVAL_SCHEMES`]): their second chance is a real tunnel
-/// check through meow-rs. Success revives into the `ready` tier, an
-/// authoritative tunnel failure advances the recheck ladder, a meow-rs
-/// fault is journaled unverified and leaves the row due: an outage must
-/// not retire a healthy proxy (see [`journal_engine_fault`]). Returns the
-/// counters of the batch plus the ids of every row it judged, the
-/// hand-off the T1 and T2 lanes of the same cycle skip.
+/// The quarantine revival lane: the second chance of a quarantined row is
+/// a real tunnel check through meow-rs. Success revives into the `ready`
+/// tier, an authoritative tunnel failure advances the recheck ladder, a
+/// meow-rs fault is journaled unverified and leaves the row due: an outage
+/// must not retire a healthy proxy (see [`journal_engine_fault`]).
+///
+/// A row the engine cannot express can never be verified, so it is settled
+/// on the ladder instead of being left due (see
+/// [`reject_unverifiable_quarantine_row`]) — before the meow-rs backoff
+/// check, so an engine outage does not freeze that drain. Returns the
+/// counters of the batch plus the ids of every row it judged, the hand-off
+/// the T1 and T2 lanes of the same cycle skip.
 async fn revive_quarantined_via_t2(
     ctx: Arc<Context>,
     due: Vec<proxies::ProxyRow>,
@@ -1508,6 +1339,34 @@ async fn revive_quarantined_via_t2(
     if due.is_empty() {
         return Ok(LaneOutcome::empty());
     }
+    let mut batch = Vec::with_capacity(due.len());
+    let mut claimed = Vec::new();
+    let mut rejected = 0usize;
+    for row in due {
+        // The core mapping is the authority on what meow-rs can tunnel
+        let expressible = row
+            .scheme
+            .parse::<Scheme>()
+            .is_ok_and(fumox_core::formats::clash::is_supported);
+        if expressible {
+            batch.push(row);
+            continue;
+        }
+        let reason = format!(
+            "the tunnel engine cannot express this proxy: {}",
+            sanitize_reason(&row.scheme)
+        );
+        reject_unverifiable_quarantine_row(&ctx, row.id, row.ladder_step, &reason).await;
+        claimed.push(row.id);
+        rejected += 1;
+    }
+    if batch.is_empty() {
+        return Ok(LaneOutcome {
+            checked: rejected,
+            claimed,
+            ..LaneOutcome::default()
+        });
+    }
     let now = now_ts();
     if now < ctx.meow_retry_at.load(Ordering::Relaxed) {
         tracing::debug!(
@@ -1515,17 +1374,22 @@ async fn revive_quarantined_via_t2(
             backoff_secs = ctx.meow_backoff_secs.load(Ordering::Relaxed),
             "meow-rs in backoff, quarantine revival skipped"
         );
-        return Ok(LaneOutcome::empty());
+        return Ok(LaneOutcome {
+            checked: rejected,
+            claimed,
+            ..LaneOutcome::default()
+        });
     }
-    let outcome = run_t2_tunnel_batch(ctx, due, cycle, TunnelLane::Revival).await?;
-    // A row the guard kept away from the engine was still journaled
-    // (unverified), so it shows in `checked` next to the verdict rows
+    let outcome = run_t2_tunnel_batch(ctx, batch, cycle, TunnelLane::Revival).await?;
+    claimed.extend(outcome.claimed);
     Ok(LaneOutcome {
-        checked: outcome.checked + outcome.aborted,
+        // A row the guard kept away from the engine was still journaled
+        // (unverified), so it shows in `checked` next to the verdict rows
+        checked: outcome.checked + outcome.aborted + rejected,
         blocked: outcome.blocked,
         engine_faults: outcome.engine_faults,
         deferred: outcome.deferred,
-        claimed: outcome.claimed,
+        claimed,
     })
 }
 
@@ -1877,31 +1741,53 @@ async fn run_tunnel_reload(
     tracing::debug!(test_url = %state.test_url, "tunnel batch test URL");
     let (tasks, skipped, skipped_ids) =
         spawn_tunnel_checks(&ctx, cycle, lane, batch, &included, &state).await;
-    let (checked, aborted, deferred, judged) = collect_tunnel_results(tasks).await;
 
-    classify_unavailable_outcomes(&ctx, &state).await;
-    // The batch is over: charge the failed tunnels (or not, when the test
-    // endpoint is the suspect), the way the lane's ladder reads them
-    match lane {
-        TunnelLane::T2 {
-            fail_limit,
-            min_secs,
-            spread_secs,
-        } => {
-            settle_t2_failures(
-                &ctx,
-                &state.verdicts,
-                &state.test_url,
+    // The tail (join, settlement, fault classification) runs detached from
+    // the cycle future: the scheduler's hard timeout drops that future, and
+    // a dropped future left the checks' journal rows without their
+    // fail-budget charge, while the successes were already applied by the
+    // tasks themselves. The settle also runs before the classification,
+    // whose engine liveness ping can take seconds
+    let tail = tokio::spawn(async move {
+        let (checked, aborted, deferred, judged) = collect_tunnel_results(tasks).await;
+        // The batch is over: charge the failed tunnels (or not, when the
+        // test endpoint is the suspect), the way the lane's ladder reads them
+        match lane {
+            TunnelLane::T2 {
                 fail_limit,
                 min_secs,
                 spread_secs,
-            )
-            .await;
+            } => {
+                settle_t2_failures(
+                    &ctx,
+                    &state.verdicts,
+                    &state.test_url,
+                    fail_limit,
+                    min_secs,
+                    spread_secs,
+                )
+                .await;
+            }
+            TunnelLane::Revival => {
+                settle_revival_failures(&ctx, &state.verdicts, &state.test_url).await
+            }
         }
-        TunnelLane::Revival => {
-            settle_revival_failures(&ctx, &state.verdicts, &state.test_url).await
+        classify_unavailable_outcomes(&ctx, &state).await;
+        (
+            checked,
+            aborted,
+            deferred,
+            judged,
+            state.engine_faults.load(Ordering::Relaxed),
+        )
+    });
+    let (checked, aborted, deferred, judged, engine_faults) = match tail.await {
+        Ok(counts) => counts,
+        Err(error) => {
+            tracing::error!(%error, "the tunnel batch tail did not finish; its failed checks are not charged");
+            (0, 0, 0, Vec::new(), 0)
         }
-    }
+    };
     let mut claimed = skipped_ids;
     claimed.extend(judged);
     Ok(TunnelOutcome {
@@ -1909,7 +1795,7 @@ async fn run_tunnel_reload(
         aborted,
         skipped,
         blocked: 0,
-        engine_faults: state.engine_faults.load(Ordering::Relaxed),
+        engine_faults,
         deferred,
         claimed,
     })
@@ -2434,25 +2320,39 @@ async fn reject_quarantine_record(ctx: &Context, id: i64, step: i64, reason: &st
 /// batch in which every tunnel failed is a verdict about the test
 /// endpoint, so the rows stay due and are retried when the endpoint
 /// answers again.
+///
+/// The endpoint can explain a first failure, not a repeat: a row that
+/// already carries a real T2 failure against it advances the ladder even
+/// here, otherwise a blocked endpoint shields a dead tunnel from removal
+/// indefinitely (the rule the regular T2 lane applies, see
+/// [`settle_t2_failures`]).
 async fn settle_revival_failures(ctx: &Context, verdicts: &T2Verdicts, test_url: &str) {
     let failures = verdicts.take_failures();
     if failures.is_empty() {
         return;
     }
-    if endpoint_suspect(verdicts, failures.len()) {
+    let charged: std::collections::HashSet<i64> = if endpoint_suspect(verdicts, failures.len()) {
+        let repeat = repeat_t2_offenders(&ctx.pool, &failures).await;
         tracing::warn!(
             failures = failures.len(),
+            charged = repeat.len(),
             test_url = %test_url,
             "every T2 revival check failed the tunnel: the test endpoint is suspect, \
-             the quarantine ladder was not advanced"
+             only the proxies that already failed a T2 check advance the ladder"
         );
-        return;
-    }
+        repeat
+    } else {
+        failures.iter().map(|failure| failure.id).collect()
+    };
     // The whole batch advances in one transaction
     let rows: Vec<(i64, i64, i64)> = failures
-        .iter()
+        .into_iter()
+        .filter(|failure| charged.contains(&failure.id))
         .map(|failure| (failure.id, failure.now, failure.ladder_step.unwrap_or(0)))
         .collect();
+    if rows.is_empty() {
+        return;
+    }
     advance_quarantine_ladder_batch(&ctx.pool, &rows, &ctx.config.probe.recheck_delays_secs).await;
 }
 
@@ -2487,9 +2387,9 @@ fn log_ladder_transition(id: i64, transition: proxies::Transition) {
     }
 }
 
-/// Advance the recheck ladder of one failed recheck (a T1 recheck, a
-/// vet-refused recheck, a row the stored data cannot describe): the proxy
-/// is removed after the last configured step.
+/// Advance the recheck ladder of one failed recheck (a vet-refused recheck,
+/// a row the stored data cannot describe): the proxy is removed after the
+/// last configured step.
 async fn advance_recheck_ladder(ctx: &Context, id: i64, now: i64, step: i64, delays: &[i64]) {
     match proxies::quarantine_check_failed(&ctx.pool, id, now, step, delays).await {
         Ok(proxies::Transition::Removed) => {
@@ -2527,12 +2427,12 @@ async fn apply_quarantine_vet_block(
     advance_recheck_ladder(ctx, id, now_ts(), step, &delays).await;
 }
 
-/// A row the stored data cannot describe can never be checked, so leaving
-/// it due would spend the quarantine quota every cycle on a verdict it
-/// can never get. The skip is a failed recheck instead: journaled, the
-/// ladder advances (or the proxy is removed after the last configured
-/// step), the same verdict as [`reject_quarantine_record`] and
-/// [`apply_quarantine_vet_block`].
+/// A quarantined row the tunnel engine cannot express can never be
+/// verified, so leaving it due would spend the quarantine quota every
+/// cycle on a verdict it can never get. The skip is a failed recheck
+/// instead: journaled, the ladder advances (or the proxy is removed after
+/// the last configured step), the same verdict as
+/// [`reject_quarantine_record`] and [`apply_quarantine_vet_block`].
 async fn reject_unverifiable_quarantine_row(ctx: &Context, id: i64, step: i64, reason: &str) {
     journal(
         ctx,
@@ -2542,120 +2442,15 @@ async fn reject_unverifiable_quarantine_row(ctx: &Context, id: i64, step: i64, r
             ok: false,
             latency_ms: None,
             error: Some(reason),
-            // A skipped row never reached a socket, so the T1 family kind
-            // stands in and `error` names the real defect
-            probe_kind: t1::CheckKind::Tcp.as_str(),
+            // The engine never saw the row, so no verdict was possible:
+            // the unverified kind records that and `error` names the real
+            // defect
+            probe_kind: T2_UNVERIFIED_KIND,
         },
     )
     .await;
     let delays = ctx.config.probe.recheck_delays_secs.clone();
     advance_recheck_ladder(ctx, id, now_ts(), step, &delays).await;
-}
-
-/// One quarantine re-check: success revives the proxy with a clean slate;
-/// failure advances the configured ladder or removes the proxy after the
-/// last configured step. `vetted` carries the SSRF-approved dial
-/// addresses (see [`vet_target_addrs`]).
-async fn perform_quarantine_check(
-    ctx: &Context,
-    id: i64,
-    target: &t1::Target<'_>,
-    step: i64,
-    delays: &[i64],
-) {
-    let (connect_timeout, tls_timeout) = t1_timeouts(&ctx.config.probe);
-    let outcome = t1::run(target, connect_timeout, tls_timeout).await;
-    let now = now_ts();
-
-    match outcome {
-        Ok(elapsed) => {
-            record_revival_success(ctx, id, target.kind.as_str(), now, elapsed, step).await;
-        }
-        Err(reason) => {
-            // The reason names the dial target and the handshake error,
-            // both feed-controlled: sanitize before the log and the journal
-            let reason = sanitize_reason(&reason);
-            record_recheck_failure(ctx, id, target.kind.as_str(), now, &reason, step, delays).await;
-        }
-    }
-}
-
-/// Journal the successful recheck and revive the proxy. The revival check
-/// is T1 (TCP/TLS), so the proxy returns to the plain `alive` tier; the
-/// next successful T2 promotes it to `ready`.
-///
-/// The fail budget survives a revival that follows a T2 failure: a T1
-/// recheck cannot see the tunnel, so a clean slate here handed a
-/// tunnel-dead proxy a fresh budget every ladder round and it cycled
-/// between `quarantine` and `alive` forever. Same strict T2 priority the
-/// regular T1 lane applies (see [`perform_t1_check`]).
-async fn record_revival_success(
-    ctx: &Context,
-    id: i64,
-    probe_kind: &str,
-    now: i64,
-    elapsed: Duration,
-    step: i64,
-) {
-    let latency = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
-    journal(
-        ctx,
-        ProbeResultEntry {
-            proxy_id: id,
-            checked_at: now,
-            ok: true,
-            latency_ms: Some(latency),
-            error: None,
-            probe_kind,
-        },
-    )
-    .await;
-    let reset = match probe_repo::last_failed_kind(&ctx.pool, id).await {
-        Ok(kind) => !kind.as_deref().is_some_and(probe_repo::is_t2_kind),
-        Err(error) => {
-            tracing::warn!(id, %error, "last-failure lookup failed; keeping fail counter");
-            false
-        }
-    };
-    match proxies::check_succeeded(
-        &ctx.pool,
-        id,
-        now,
-        Some(latency),
-        reset,
-        fumox_core::models::ProxyStatus::Alive,
-    )
-    .await
-    {
-        Ok(_) => tracing::info!(id, step, "quarantined proxy revived"),
-        Err(error) => tracing::warn!(id, %error, "failed to record quarantine success"),
-    }
-}
-
-/// Journal the failed recheck and advance the configured ladder (see
-/// [`advance_recheck_ladder`]).
-async fn record_recheck_failure(
-    ctx: &Context,
-    id: i64,
-    probe_kind: &str,
-    now: i64,
-    reason: &str,
-    step: i64,
-    delays: &[i64],
-) {
-    journal(
-        ctx,
-        ProbeResultEntry {
-            proxy_id: id,
-            checked_at: now,
-            ok: false,
-            latency_ms: None,
-            error: Some(reason),
-            probe_kind,
-        },
-    )
-    .await;
-    advance_recheck_ladder(ctx, id, now, step, delays).await;
 }
 
 /// What one T2 batch produced, for the cycle log. `checked` counts rows

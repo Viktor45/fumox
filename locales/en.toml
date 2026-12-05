@@ -526,7 +526,7 @@
 "px.geography_hint" = "The values need GeoLite2 databases and are refreshed the next time the card is opened."
 "px.history_shown" = "rows shown: {n}"
 "px.history_title" = "Probe history"
-"px.kind_legend" = "T1 checks reachability only: tcp = TCP connect, tls = TLS handshake. T2 brings a tunnel up through the proxy; t2_unverified means the tunnel engine was unavailable, so the attempt says nothing about the proxy. speed = a download-rate measurement, trace = Cloudflare trace facts: diagnostics through the pinned listener, never a verdict."
+"px.kind_legend" = "T1 checks reachability only: tcp = TCP connect, tls = TLS handshake. T2 brings a tunnel up through the proxy; t2_unverified means no verdict was possible (the tunnel engine was unavailable, the test endpoint was suspect, or the engine cannot express the proxy), so the attempt says nothing about the proxy. speed = a download-rate measurement, trace = Cloudflare trace facts: diagnostics through the pinned listener, never a verdict."
 "px.kind_t2" = "T2 · tunnel"
 "px.kind_t2_unverified" = "T2 · no verdict"
 "px.kind_tcp" = "T1 · TCP connect"

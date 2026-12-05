@@ -525,12 +525,15 @@ second_chance_spread_hours = 1
 # ступени удаляет прокси. Длина произвольная (до 16 ступеней, каждая до 30
 # дней); пустой массив = удалять сразу после провала второго шанса. Порядок
 # значений не проверяется: ретрай N берет задержку из N-й записи списка как есть.
+# Каждая повторная проверка карантина — туннельная проверка через meow-rs,
+# T1 в карантине не выполняется.
 # Quarantine recheck ladder: failing recheck N schedules recheck N+1 after
 # entry N-1; failing the last entry removes the proxy. At most 16 steps, each
 # 1..=2592000 seconds (30 days); beyond that the config fails to load rather
 # than being silently trimmed. An empty list removes right after the failed
 # second chance. Entry order is not validated: recheck N takes the delay
-# from the Nth entry as is
+# from the Nth entry as is. Every quarantine recheck is a meow-rs tunnel
+# check: a quarantined proxy gets no T1 connect
 # 15 мин / 15m
 recheck_delays_secs = [900]   # 15m
 # Диапазон: 0..=365 дней (форма), 0 читается как 1 день.
@@ -602,20 +605,25 @@ config_path = "/shared/meow.yaml"
 # проверки цикла бьют по нему, поэтому недоступный адрес больше не дает
 # одному прокси разные вердикты подряд. Если через туннель не прошел весь
 # батч (ни одного успеха при двух и более неудачах), адрес считается
-# подозрительным: прокси получают отметку "не проверен", а лестница отказов
-# не растет. Адрес по умолчанию — https: запрос идет через проверяемый
-# прокси, и вредоносный прокси не может подделать ответ по plain HTTP,
-# выдав ее за рабочий туннель.
+# подозрительным: прокси, у которых еще не было настоящей неудачи T2,
+# получают отметку "не проверен" (она журналится как t2_unverified), а
+# лестница отказов не растет. Прокси с уже имеющейся неудачей T2 запись в
+# лестницу все равно получает: иначе заблокированный адрес бесконечно
+# прикрывал бы мертвый туннель. Адрес по умолчанию — https: запрос идет
+# через проверяемый прокси, и вредоносный прокси не может подделать ответ
+# по plain HTTP, выдав ее за рабочий туннель.
 # A string, an array of strings, or a comma-separated string. Every entry is
 # an absolute http(s) URL: a non-http scheme and a hostless entry are refused
 # at config load. The probe draws one URL per cycle and every check of that
 # cycle hits it, so a dead endpoint no longer gives one proxy opposite
 # verdicts in consecutive cycles. When the whole batch failed (no success at
 # all and more than one failure), the endpoint is treated as suspect: the
-# proxies are stamped unverified and the fail ladder does not grow. The
-# default is https: the request goes through the proxy under test, so a
-# hostile proxy cannot forge a plaintext answer and pass it off as a working
-# tunnel
+# proxies are stamped unverified (journalled as t2_unverified) and the fail
+# ladder does not grow, except for a proxy that already carries a real T2
+# failure, which is charged anyway: otherwise a blocked endpoint shields a
+# dead tunnel indefinitely. The default is https: the request goes through
+# the proxy under test, so a hostile proxy cannot forge a plaintext answer
+# and pass it off as a working tunnel
 test_url = ["https://www.gstatic.com/generate_204"]
 # Диапазон: 1..=600 секунд (форма). Уходит в meow-rs параметром timeout у
 # проверки задержки (это и есть бюджет туннеля) и одновременно служит

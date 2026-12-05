@@ -2467,25 +2467,6 @@ impl T1Candidate {
     }
 }
 
-/// Quarantined proxy whose next scheduled check has come due.
-#[derive(Debug, Clone, FromRow)]
-pub struct DueQuarantine {
-    pub id: i64,
-    pub scheme: String,
-    pub host: String,
-    pub port: i64,
-    pub params: Option<String>,
-    /// The ladder step this row is waiting on (0 = second chance).
-    pub ladder_step: i64,
-}
-
-impl DueQuarantine {
-    /// The entry the stored columns describe; see [`T1Candidate::to_entry`].
-    pub fn to_entry(&self) -> crate::Result<ProxyEntry> {
-        stored_entry(&self.scheme, &self.host, self.port, self.params.as_deref())
-    }
-}
-
 /// The entry a stored proxy row describes, rebuilt from the columns a
 /// probe candidate carries: the parameters come back from their JSON
 /// projection, credential and raw line stay empty (not part of a
@@ -2588,11 +2569,6 @@ pub const T2_SCHEMES: &[&str] = &[
     "anytls",
 ];
 
-/// Schemes whose quarantined rows revive through the T2 tunnel check: a TCP
-/// connect to a QUIC port proves nothing. Exactly hysteria2; tuic/mieru keep
-/// the T1 recheck ladder.
-pub const T2_REVIVAL_SCHEMES: &[&str] = &["hysteria2"];
-
 /// Per-slot size of the bounded candidate window: one draw reads
 /// `SAMPLE_WINDOW_FACTOR * limit` eligible rows around a uniformly random
 /// id anchor and shuffles that window down to `limit`. The factor is the
@@ -2615,12 +2591,6 @@ trait SampledRow: Send + Unpin {
 }
 
 impl SampledRow for T1Candidate {
-    fn row_id(&self) -> i64 {
-        self.id
-    }
-}
-
-impl SampledRow for DueQuarantine {
     fn row_id(&self) -> i64 {
         self.id
     }
@@ -2904,13 +2874,15 @@ pub async fn oldest_quarantined_at(pool: &DbPool) -> crate::Result<Option<i64>> 
 }
 
 /// Every `quarantine` row due at `now` (second chance or recheck ladder
-/// step): each row carries exactly one `ladder_at` (NULL only while a
-/// check is in flight), so a single comparison suffices and the failed
-/// step travels in `ladder_step`.
+/// step), as full rows: the recheck is the meow-rs tunnel check, which
+/// needs the credentials and the ladder step. Each row carries exactly
+/// one `ladder_at` (NULL only while a check is in flight), so a single
+/// comparison suffices and the failed step travels in `ladder_step`.
 ///
-/// Rows of the [`T2_REVIVAL_SCHEMES`] schemes are not offered here: their
-/// lane is [`select_due_quarantine_t2`], so a due row is never charged by
-/// both lanes in one cycle.
+/// No scheme filter: a quarantined row is rechecked through the tunnel
+/// whatever its scheme, and the probe settles the rows the engine cannot
+/// express on the ladder instead (a row that can never be verified must
+/// not sit due forever).
 ///
 /// The due rows are drawn through [`select_window_sample`] (bounded
 /// id-anchored window, shuffled down to `limit`): the due pool is usually
@@ -2921,53 +2893,12 @@ pub async fn select_due_quarantine(
     pool: &DbPool,
     now: i64,
     limit: u32,
-) -> crate::Result<Vec<DueQuarantine>> {
-    let excluded = vec!["?"; T2_REVIVAL_SCHEMES.len()].join(", ");
-    let predicate = format!(
-        "p.status = 'quarantine'
-           AND p.ladder_at IS NOT NULL
-           AND p.ladder_at <= ?
-           AND p.scheme NOT IN ({excluded})"
-    );
-    let mut binds = vec![SelectorBind::Int(now)];
-    binds.extend(
-        T2_REVIVAL_SCHEMES
-            .iter()
-            .map(|scheme| SelectorBind::Text(scheme)),
-    );
-    select_window_sample(
-        pool,
-        "p.id, p.scheme, p.host, p.port, p.params, p.ladder_step",
-        &predicate,
-        &binds,
-        limit,
-    )
-    .await
-}
-
-/// The T2 counterpart of [`select_due_quarantine`]: due rows of the
-/// [`T2_REVIVAL_SCHEMES`] schemes, as full rows (the tunnel check needs
-/// the credentials and the ladder step [`DueQuarantine`] omits). Drawn
-/// through [`select_window_sample`] like its T1-side sibling.
-pub async fn select_due_quarantine_t2(
-    pool: &DbPool,
-    now: i64,
-    limit: u32,
 ) -> crate::Result<Vec<ProxyRow>> {
-    let supported = vec!["?"; T2_REVIVAL_SCHEMES.len()].join(", ");
-    let predicate = format!(
-        "p.status = 'quarantine'
+    let predicate = "p.status = 'quarantine'
            AND p.ladder_at IS NOT NULL
-           AND p.ladder_at <= ?
-           AND p.scheme IN ({supported})"
-    );
-    let mut binds = vec![SelectorBind::Int(now)];
-    binds.extend(
-        T2_REVIVAL_SCHEMES
-            .iter()
-            .map(|scheme| SelectorBind::Text(scheme)),
-    );
-    select_window_sample(pool, "p.*", &predicate, &binds, limit).await
+           AND p.ladder_at <= ?";
+    let binds = vec![SelectorBind::Int(now)];
+    select_window_sample(pool, "p.*", predicate, &binds, limit).await
 }
 
 /// Apply a successful check: `status_to` picks the tier (a T1 success never

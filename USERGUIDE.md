@@ -1086,7 +1086,7 @@ and the first is the one to prefer:
 | ---------------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `api_addr`             | `"127.0.0.1:9090"`                         | meow-rs REST API address (its external-controller)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `config_path`          | `"config/meow.yaml"`                       | Where the probe writes the generated Clash config. **Must be a path meow-rs itself can read** (in Docker: the shared volume). The generated config repeats the controller secret (`[meow].api_token`): meow-rs v0.30.0 refuses a reload that adds, changes or removes the YAML secret, so a config without it would be refused and no T2 check of the batch would run. A kernel that runs on a different YAML secret (meow-rs started with `--secret`, which keeps the key out of the YAML) is served by the document without the key: the probe falls back on the refusal. The file therefore holds the secret next to the proxy credentials (mode 0640 in the shared volume)                                                                                                                                                                                    |
-| `test_url`             | `["https://www.gstatic.com/generate_204"]` | URL(s) fetched through the proxy for delay tests: one URL, a TOML array, or a comma-separated string. Every entry must be an absolute `http(s)` URL (a non-http scheme and a hostless entry are refused at config load). The probe draws one URL per cycle and every check of that cycle hits it, so a blocked endpoint no longer gives one proxy opposite verdicts in consecutive cycles; when a whole batch fails, the proxies are stamped unverified instead of being charged. iOS/Apple check URLs (`captive.apple.com/...`) answer 200, not 204 (usable, but only if your client accepts non-204 answers) |
+| `test_url`             | `["https://www.gstatic.com/generate_204"]` | URL(s) fetched through the proxy for delay tests: one URL, a TOML array, or a comma-separated string. Every entry must be an absolute `http(s)` URL (a non-http scheme and a hostless entry are refused at config load). The probe draws one URL per cycle and every check of that cycle hits it, so a blocked endpoint no longer gives one proxy opposite verdicts in consecutive cycles; when a whole batch fails (no success at all and more than one failure), the endpoint is treated as suspect: the proxies that never failed a T2 check before are stamped unverified (the withdrawal is journalled as `t2_unverified` next to the failed check), while a proxy that already carries a real T2 failure is charged anyway, so a blocked endpoint cannot shield a dead tunnel from removal. iOS/Apple check URLs (`captive.apple.com/...`) answer 200, not 204 (usable, but only if your client accepts non-204 answers) |
 | `timeout_secs`         | `10`                                       | Per-check timeout                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `backoff_initial_secs` | `60`                                       | Initial T2 backoff while meow-rs is unavailable (doubles per consecutive failure)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `backoff_max_secs`     | `900`                                      | T2 backoff ceiling (15 min); a dead meow-rs is never mistaken for dead proxies                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -1233,8 +1233,8 @@ The `fumox-probe` daemon runs an endless cycle (default: every 60 s), each
 cycle in four passes:
 
 1. **Quarantine dues**: second chances and recheck-ladder steps whose moment
-   has arrived (quarantined hysteria2 is re-checked through the T2 tunnel,
-   see below);
+   has arrived; every due row is re-checked through the T2 tunnel, never by a
+   T1 connect (see below);
 2. **Priority queue**: freshly inserted proxies the server queued at source
    refresh time (up to `[ingest].refresh_check_limit` per refresh), drained
    newest first, then removed from the queue before the checks run;
@@ -1264,14 +1264,18 @@ are never queued (they could not be checked anyway), and a proxy that leaves
 QUIC protocols (hysteria2, tuic) skip T1: a TCP connect to a UDP port proves
 nothing. **hysteria2** is not hurt by that: a fresh `unknown` hysteria2 goes
 straight into the T2 sample and from there follows the regular state machine
-(the failure counter is shared with T1). The T2 path stays open in quarantine:
-a quarantined hysteria2 is revived by a real tunnel check through meow-rs
-rather than a TCP connect that cannot succeed: success returns the row to
-the `ready` tier with a clean slate, and a failed tunnel check advances the
-same recheck ladder as any other scheme. **tuic and mieru are unprobeable**
-altogether (meow-rs doesn't support them): they keep status `unknown` forever,
-always pass health filters, and are badged "unprobeable" in the admin panel.
-Exclude them with `filter.protocols` if you don't want them in a profile.
+(the failure counter is shared with T1). Quarantine has no T1 at all: a
+quarantined proxy is rechecked by a real tunnel check through meow-rs
+whatever its scheme, because a TCP connect says nothing about a tunnel that
+already failed — a success returns the row to the `ready` tier with a clean
+slate, and a failed tunnel check advances the recheck ladder. A quarantined
+row the tunnel engine cannot express (tuic, mieru, an unparseable scheme)
+cannot be rechecked by anything: it is journalled as unverifiable and walks
+the same ladder to `removed`.
+**tuic and mieru are unprobeable** altogether (meow-rs doesn't support them):
+they keep status `unknown` forever, always pass health filters, and are badged
+"unprobeable" in the admin panel. Exclude them with `filter.protocols` if you
+don't want them in a profile.
 
 ### Measurements: the Cloudflare trace and the download speed
 
@@ -1333,16 +1337,15 @@ stateDiagram-v2
     unknown --> quarantine : fail_limit consecutive failures
     alive --> quarantine : fail_limit consecutive failures
     ready --> quarantine : fail_limit consecutive failures
-    quarantine --> alive : second chance or a ladder step succeeds
-    quarantine --> ready : a hysteria2 tunnel revival succeeds
+    quarantine --> ready : a tunnel recheck succeeds
     quarantine --> removed : second chance and every ladder step fail
     note right of unknown
         hysteria2 skips T1
         and goes straight to T2
     end note
     note right of quarantine
-        quarantined hysteria2
-        revives via a T2 tunnel check
+        no T1 in quarantine:
+        every recheck is a T2 tunnel check
     end note
 ```
 
@@ -1361,17 +1364,18 @@ The rules in plain language:
 - **Second chance.** At a random moment of the **[12 h, 16 h)** window after
   quarantine (`quarantined_at + second_chance_min_hours +
   U(0..second_chance_spread_hours)`, UTC, drawn once and stored) the proxy is
-  re-checked. Success → back to `alive`. For every scheme except hysteria2
-  the second chance and the ladder steps are T1 checks, and a quarantined
-  proxy no longer enters the T2 sample. Quarantined hysteria2 is the one
-  exception: its second chance and ladder steps run as T2 tunnel checks
-  through meow-rs (a TCP connect cannot succeed against a QUIC port), and
-  a successful tunnel check revives it straight into `ready`.
+  re-checked. Every second chance and every ladder step is a T2 tunnel check
+  through meow-rs, whatever the scheme: a TCP connect proves nothing about a
+  tunnel that already failed. Success → straight to `ready` with a clean
+  slate. A row the engine cannot express is journalled as unverifiable and
+  charged like a failed recheck.
 - **Recheck ladder.** After a failed second chance the proxy walks the ladder
   of `[probe].recheck_delays_secs` (default 15 min → 30 min → 1 h): failing
   step N schedules step N+1 after the Nth array entry; failing the last step
-  → `removed`. Any success → `alive`; for quarantined hysteria2 the
-  success comes from the T2 tunnel revival and lands in `ready`. The ladder
+  → `removed`. Any success → `ready`. When a whole revival batch fails the
+  tunnel at once (the test endpoint is the suspect, not the proxies), only
+  the rows that already failed a T2 check before are charged; the others stay
+  due and are retried. The ladder
   length is arbitrary (up to
   16 steps of at most 30 days); an empty list removes the proxy right after
   the failed second chance. With the defaults, the "quarantine → removed"
@@ -1517,7 +1521,7 @@ throughput:
 
 | Knob | Effect | When to touch |
 |------|--------|--------------|
-| `[probe].sample_size` | Rows a cycle takes from the queue, before concurrency. | First lever, the main throughput control — but raising it has two prices: the cycle gets longer (the quarantine lane grows with the batch) and meow-rs gets more load, since every T2 row of the bigger sample is a real tunnel request. |
+| `[probe].sample_size` | Rows a cycle takes from the queue, before concurrency. | First lever, the main throughput control — but raising it has two prices: the cycle gets longer (the quarantine lane grows with the batch) and meow-rs gets more load, since every T2 row of the bigger sample and every quarantine recheck is a real tunnel request. |
 | `[probe].concurrency` | Parallel checks *within* a cycle. | Only when one cycle no longer fits `cycle_interval_secs`. |
 | `[probe].cycle_interval_secs` | How often a new cycle starts. | Tighten only after `sample_size` is already large. |
 

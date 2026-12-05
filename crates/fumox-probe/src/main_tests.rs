@@ -1532,90 +1532,6 @@ async fn a_suspect_batch_charges_proxies_that_already_failed_t2() {
     );
 }
 
-/// A T1 quarantine recheck cannot see the tunnel, so it must not hand a
-/// proxy quarantined by T2 failures a fresh fail budget: the row returns
-/// to `alive` with its counter intact and the next T2 failure puts it
-/// straight back into quarantine. With a clean slate on every revival a
-/// tunnel-dead proxy whose port answers cycled between `quarantine` and
-/// `alive` forever.
-#[tokio::test]
-async fn a_t1_revival_does_not_clear_a_t2_fail_budget() {
-    let (_dir, pool) = temp_pool().await;
-
-    // A live listener: the T1 recheck succeeds
-    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = tcp.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = match tcp.accept().await {
-                Ok(ok) => ok,
-                Err(_) => break,
-            };
-            tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                let _ = socket.shutdown().await;
-            });
-        }
-    });
-
-    // Every delay check fails: the tunnel is dead while the port answers
-    let meow_addr = spawn_mock_meow(|| async {
-        (
-            axum::http::StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"message":"invalid credential"})),
-        )
-    })
-    .await;
-
-    // Quarantined by two T2 failures, the last one the newest row of its
-    // journal, and already due for a recheck
-    let id = seed_proxy(&pool, "vless", "127.0.0.1", port, "quarantine").await;
-    sqlx::query(
-        "UPDATE proxies SET fail_count = 2, quarantined_at = 100, ladder_at = 200,
-             ladder_step = 0, last_t2_failed_at = 150 WHERE id = ?",
-    )
-    .bind(id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO probe_results (proxy_id, checked_at, ok, error, probe_kind)
-         VALUES (?, 150, 0, 'invalid credential', 't2')",
-    )
-    .bind(id)
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let (_dir, config) = test_config_with_dir(2, &meow_addr);
-    let ctx = Arc::new(
-        Context::new(config, pool.clone())
-            .await
-            .expect("test context"),
-    );
-
-    run_cycle(ctx.clone()).await.unwrap();
-
-    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
-    assert_eq!(row.status, "alive", "the T1 recheck revives the row");
-    assert_eq!(
-        row.fail_count, 2,
-        "a T1 success must not wipe a T2 fail budget"
-    );
-    assert!(
-        row.last_t2_failed_at.is_some(),
-        "the outstanding T2 verdict stays stamped"
-    );
-    assert_eq!(row.ladder_at, None, "the quarantine schedule clears");
-    assert_eq!(row.ladder_step, 0);
-
-    // The next T2 failure finds the budget intact and quarantines again
-    run_cycle(ctx).await.unwrap();
-    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
-    assert_eq!(row.status, "quarantine");
-    assert!(row.ladder_at.is_some());
-}
-
 /// The meow.yaml mode is re-asserted on every write: a pre-existing file
 /// (older binary, hand-copied sample, restored backup) must not keep its
 /// old, possibly world-readable mode.
@@ -1782,13 +1698,23 @@ async fn t1_success_cannot_rescue_proxies_failing_t2() {
     assert_eq!(row.status, "quarantine");
 }
 
+/// A quarantined row of a T1-probeable scheme is rechecked through the
+/// tunnel too: no TCP/TLS attempt is made, an authoritative tunnel failure
+/// walks the configured ladder and the final failed recheck removes the row.
 #[tokio::test]
 async fn quarantine_due_check_runs_after_second_chance_and_removes_after_ladder() {
     let (_dir, pool) = temp_pool().await;
 
-    // Dead port: every recheck will fail
-    let dead_port = closed_loopback_port().await;
-    let id = seed_proxy(&pool, "vless", "127.0.0.1", dead_port, "quarantine").await;
+    // The engine tried, the tunnel is dead: every recheck will fail
+    let meow_addr = spawn_mock_meow(|| async {
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "An error occurred in the delay test",
+        )
+    })
+    .await;
+
+    let id = seed_proxy(&pool, "vless", "127.0.0.1", 443, "quarantine").await;
 
     // Second chance already due (in the past)
     sqlx::query(
@@ -1799,7 +1725,7 @@ async fn quarantine_due_check_runs_after_second_chance_and_removes_after_ladder(
     .await
     .unwrap();
 
-    let (_dir, config) = test_config_with_dir(2, "127.0.0.1:1");
+    let (_dir, config) = test_config_with_dir(2, &meow_addr);
     let ctx = Arc::new(
         Context::new(config, pool.clone())
             .await
@@ -1831,19 +1757,26 @@ async fn quarantine_due_check_runs_after_second_chance_and_removes_after_ladder(
     let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
     assert_eq!(row.status, "removed");
     assert!(row.removed_at.is_some());
+
+    for kind in ["tcp", "tls"] {
+        assert_eq!(
+            count_probe_results(&pool, id, Some(kind), None).await,
+            0,
+            "a quarantined row gets no T1 check"
+        );
+    }
 }
 
-/// A quarantined row the stored data cannot describe (an unknown scheme
-/// here; the same skip covers an out-of-range port and unparseable
-/// parameters) can never converge: leaving it due would spend the
-/// quarantine quota every cycle. The skip is a failed recheck: journaled,
+/// A quarantined row the tunnel engine cannot express (an unknown scheme
+/// here) can never be verified: leaving it due would spend the quarantine
+/// quota every cycle. The skip is a failed recheck: journaled unverified,
 /// the ladder advances, removal after the last configured step, the same
 /// verdict the revival-class handlers make.
 #[tokio::test]
 async fn an_unverifiable_quarantine_row_walks_the_ladder_to_removal() {
     let (_dir, pool) = temp_pool().await;
 
-    // A scheme the parser does not know: the stored row cannot be checked
+    // A scheme the parser does not know: the stored row cannot be tunneled
     let id = seed_proxy(&pool, "bogus", "127.0.0.1", 443, "quarantine").await;
     // Second chance already due (in the past)
     sqlx::query(
@@ -1890,8 +1823,8 @@ async fn an_unverifiable_quarantine_row_walks_the_ladder_to_removal() {
     assert_eq!(row.status, "removed");
     assert!(row.removed_at.is_some());
 
-    let error = last_probe_error(&pool, id, Some("tcp")).await;
-    assert!(error.contains("unknown scheme"), "{error}");
+    let error = last_probe_error(&pool, id, Some("t2_unverified")).await;
+    assert!(error.contains("cannot express this proxy"), "{error}");
 }
 
 /// A quarantined hysteria2 row is revived by the T2 tunnel check, not a T1
@@ -1946,7 +1879,7 @@ async fn quarantined_hysteria2_is_revived_by_a_tunnel_check() {
     assert_eq!(
         count_probe_results(&pool, id, Some("tcp"), None).await,
         0,
-        "a QUIC scheme must never get a T1 revival check"
+        "a quarantined row must never get a T1 check"
     );
     let ok_rows = count_probe_results(&pool, id, Some("t2"), Some(true)).await;
     assert_eq!(
@@ -2605,9 +2538,7 @@ fn an_unknown_scheme_is_logged_sanitized() {
                 params: None,
             }];
             let cycle = test_cycle(&ctx.config);
-            run_t1_checks(ctx, candidates, cycle, T1Lane::Regular)
-                .await
-                .unwrap();
+            run_t1_checks(ctx, candidates, cycle).await.unwrap();
         });
     });
     // The fmt layer separates the events with real newlines, so the buffer
@@ -3030,5 +2961,66 @@ async fn a_failed_rotation_keeps_the_stamp_of_the_last_successful_one() {
     assert_eq!(
         stamp.ts, ok_stamp.ts,
         "a failed run must not advance the last-successful-rotation stamp"
+    );
+}
+
+/// The scheduler's hard timeout drops the cycle future while a tunnel
+/// batch is still running. The batch tail (join, settlement) must outlive
+/// that drop: the checks journal their verdicts from their own tasks, so a
+/// lost settle left a failed tunnel without its fail-budget charge.
+#[tokio::test]
+async fn an_aborted_cycle_still_charges_the_tunnel_failures() {
+    let (_dir, pool) = temp_pool().await;
+    let id = seed_proxy(&pool, "vless", "127.0.0.1", 1, "alive").await;
+
+    // The engine answers only after the cycle future is gone
+    let requested = Arc::new(tokio::sync::Notify::new());
+    let handler_requested = requested.clone();
+    let meow_addr = spawn_mock_meow(move || {
+        let handler_requested = handler_requested.clone();
+        async move {
+            handler_requested.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "An error occurred in the delay test",
+            )
+        }
+    })
+    .await;
+
+    let (_dir, config) = test_config_with_dir(2, &meow_addr);
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+    let cycle = test_cycle(&ctx.config);
+    let batch = tokio::spawn(probe_t2_batch(ctx.clone(), &[], cycle));
+
+    requested.notified().await;
+    batch.abort();
+    let _ = batch.await;
+
+    let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+            if row.fail_count > 0 {
+                break row;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the fail budget must be charged after the cycle was aborted");
+    assert_eq!(row.fail_count, 1);
+    assert_eq!(
+        row.status, "alive",
+        "one failure below fail_limit is not a quarantine"
+    );
+    assert_eq!(
+        count_probe_results(&pool, id, Some("t2"), Some(false)).await,
+        1,
+        "the failed check is journaled exactly once"
     );
 }

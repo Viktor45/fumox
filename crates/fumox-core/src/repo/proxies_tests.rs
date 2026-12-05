@@ -2589,11 +2589,11 @@ async fn due_quarantine_selection_respects_schedule_and_step() {
     assert_eq!(steps[&ladder], 2);
 }
 
-/// Quarantine dues split by revival lane: [`T2_REVIVAL_SCHEMES`] rows come
-/// back only from [`select_due_quarantine_t2`], everything else only from
-/// [`select_due_quarantine`]: a due row must not be charged by both lanes.
+/// The recheck of a quarantined row is the tunnel check whatever its
+/// scheme, so the single lane offers every due row; the probe settles the
+/// ones the engine cannot express on the ladder.
 #[tokio::test]
-async fn quarantine_dues_split_by_revival_kind() {
+async fn quarantine_dues_offer_every_scheme() {
     let (_dir, pool) = temp_pool().await;
     let vless = seed_proxy(&pool, "vless", "v.example.com").await;
     let hysteria2 = seed_proxy(&pool, "hysteria2", "hy.example.com").await;
@@ -2612,49 +2612,20 @@ async fn quarantine_dues_split_by_revival_kind() {
         .await;
     }
 
-    let mut t1_ids: Vec<i64> = select_due_quarantine(&pool, 5_000, 100)
-        .await
-        .unwrap()
-        .iter()
-        .map(|d| d.id)
-        .collect();
-    t1_ids.sort();
-    assert_eq!(t1_ids, vec![vless, tuic]);
-
     // Full rows: the revival check needs credentials and the ladder step
-    let t2_due = select_due_quarantine_t2(&pool, 5_000, 100).await.unwrap();
-    let t2_ids: Vec<i64> = t2_due.iter().map(|row| row.id).collect();
-    assert_eq!(t2_ids, vec![hysteria2]);
-    assert_eq!(t2_due[0].scheme, "hysteria2");
-    assert_eq!(t2_due[0].ladder_step, 0);
+    let due = select_due_quarantine(&pool, 5_000, 100).await.unwrap();
+    let mut ids: Vec<i64> = due.iter().map(|row| row.id).collect();
+    ids.sort();
+    assert_eq!(ids, vec![vless, hysteria2, tuic]);
+    assert!(due.iter().all(|row| row.ladder_step == 0));
 
-    // Not yet due: nothing comes back from either lane
+    // Not yet due: nothing comes back
     assert!(
         select_due_quarantine(&pool, 50, 100)
             .await
             .unwrap()
             .is_empty()
     );
-    assert!(
-        select_due_quarantine_t2(&pool, 50, 100)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-}
-
-/// `T2_REVIVAL_SCHEMES` must equal the intersection of [`T1_EXCLUDED_SCHEMES`]
-/// and [`T2_SCHEMES`]: a scheme entering or leaving either set updates this
-/// const in the same change.
-#[test]
-fn t2_revival_schemes_intersect_t1_excluded_with_t2_supported() {
-    let revival: Vec<&str> = T1_EXCLUDED_SCHEMES
-        .iter()
-        .filter(|scheme| T2_SCHEMES.contains(scheme))
-        .copied()
-        .collect();
-    assert_eq!(T2_REVIVAL_SCHEMES, revival.as_slice());
-    assert_eq!(T2_REVIVAL_SCHEMES, ["hysteria2"]);
 }
 
 #[tokio::test]

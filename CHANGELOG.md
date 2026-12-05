@@ -333,9 +333,15 @@ are stamped when the batch is published.
   check, so a proxy no longer gets opposite verdicts in two consecutive
   cycles. A batch in which every tunnel failed is read as a suspect
   endpoint rather than a dead fleet: the proxies are stamped unverified
-  and the fail ladder does not grow. The shipped default is one neutral
-  endpoint, and every `[meow].test_url` entry has to be an absolute
-  `http(s)` URL: a private address needs
+  and the fail ladder does not grow. The endpoint explains a first
+  failure, not a repeat: a proxy that already carries a real T2 failure
+  is charged anyway, in the regular batch and in the quarantine revival
+  alike, otherwise a blocked endpoint shields a dead tunnel from removal
+  indefinitely; the withdrawal of the others is journaled as
+  `t2_unverified`. Guarded by
+  `a_suspect_batch_charges_proxies_that_already_failed_t2`. The shipped
+  default is one neutral endpoint, and every `[meow].test_url` entry has
+  to be an absolute `http(s)` URL: a private address needs
   `[probe].allow_private_targets = true`.
 - The configuration is checked at startup instead of at first use.
   Every numeric setting has an explicit range, a value outside it
@@ -649,6 +655,20 @@ are stamped when the batch is published.
   number: the set under the reader does not move and the cost of a page
   does not grow with its number. `idx_fetch_time_id` replaces
   `idx_fetch_time`, which was a strict prefix of it.
+- Quarantine has no T1 lane any more: every due row (the second chance
+  and every recheck-ladder step) is re-checked through a real meow-rs
+  tunnel check, whatever its scheme. A TCP connect cannot see the tunnel
+  that already failed, so the old T1 recheck revived tunnel-dead proxies
+  and reset the ladder they sat on. A success revives the row straight
+  into the `ready` tier with a clean slate, a failed tunnel check advances
+  the ladder, a row the engine cannot express (`tuic`, `mieru`, an
+  unparseable scheme) is settled on the ladder instead of sitting due
+  forever, and a meow-rs outage leaves the due rows untouched.
+  **Upgrade:** draining quarantine needs a working meow-rs now — without
+  it the due rows stay due and nothing is charged. Guarded by
+  `quarantine_dues_offer_every_scheme`,
+  `quarantine_due_check_runs_after_second_chance_and_removes_after_ladder`
+  and `an_unverifiable_quarantine_row_walks_the_ladder_to_removal`.
 
 ### Fixed
 
@@ -803,8 +823,9 @@ are stamped when the batch is published.
   now.
 - A quarantined hysteria2 could never come back: its second-chance
   checks were plain TCP connects, which fail unconditionally on a QUIC
-  port. Quarantined rows of the T2-revival schemes are re-checked
-  through a real meow-rs tunnel now; success revives the row into the
+  port. The same argument holds for every scheme, so quarantined rows are
+  re-checked through a real meow-rs tunnel now, whatever their scheme (see
+  the Changed entry on quarantine); success revives the row into the
   `ready` tier, an authoritative failure advances the same configured
   ladder, and a meow-rs outage is journaled unverified. Guarded by
   `quarantined_hysteria2_is_revived_by_a_tunnel_check`.
@@ -1533,9 +1554,9 @@ are stamped when the batch is published.
   before spawning any check, so a batch full of dead names queued one
   timeout per candidate while the check semaphore sat idle. Vetting is
   now concurrent under the same `probe.concurrency` budget and
-  order-preserving, in the T1 sample, the quarantine recheck and the
-  T2 lanes alike; a closed lane or a panicked vetting task refuses
-  that target so the row stays on the ordinary fail ladder. Guarded by
+  order-preserving, in the T1 sample and the T2 lanes alike; a closed lane
+  or a panicked vetting task refuses that target so the row stays on the
+  ordinary fail ladder. Guarded by
   `vet_hosts_preserves_order_and_policy`.
 - The meow config file's 0600 mode was only applied at creation, so a
   `meow.yaml` from an older binary, a hand-copied sample or a restored
@@ -1928,6 +1949,15 @@ are stamped when the batch is published.
   label changed with the state while the button kept a fixed
   `aria-pressed`, so the accessible state contradicted the visible
   one. One of the two is used now.
+- An aborted probe cycle lost the settle of its tunnel batch. The
+  scheduler's hard timeout drops the cycle future, and the tail that joins
+  the checks, charges the failed tunnels and classifies the engine faults
+  died with it: the checks had already journaled their verdicts from their
+  own tasks, so a batch cut short left failed tunnels without their
+  fail-budget charge. The tail runs detached from the cycle future now and
+  settles before the classification, whose engine liveness ping can take
+  seconds. Guarded by
+  `an_aborted_cycle_still_charges_the_tunnel_failures`.
 
 ### Security
 
@@ -2259,6 +2289,14 @@ are stamped when the batch is published.
   CLI, together with the warning that a copy of the `.db` file taken
   while the WAL is active is not a backup. The endpoint table also
   names, per endpoint, which source error class speaks for the answer.
+- The guides follow the quarantine change: section 10 states that every
+  quarantine recheck is a T2 tunnel check (the state diagram lost its
+  `quarantine --> alive` edge, a success lands in `ready`), the `test_url`
+  row and the `config/app.toml` comments carry the repeat-offender
+  exception and the `t2_unverified` journal row, and the Russian guide was
+  brought in line with the English one. The proxy card's kind legend names
+  the three reasons a `t2_unverified` row carries no verdict (an engine
+  outage, a suspect test endpoint, a proxy the engine cannot express).
 
 ## 2026-09-23 · sha-b72b03f
 

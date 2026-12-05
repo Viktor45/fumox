@@ -1407,7 +1407,8 @@ async fn a_kernel_without_a_yaml_secret_is_served_by_the_document_without_one() 
 /// endpoint, not about the proxies: meow-rs answers a blocked or degraded
 /// endpoint exactly like a dead tunnel. The proxies are stamped unverified
 /// and the fail ladder is not charged, so one unreachable endpoint cannot
-/// empty the pool.
+/// empty the pool, and the withdrawal is journaled next to the `t2` rows
+/// the checks already wrote.
 #[tokio::test]
 async fn a_batch_where_every_tunnel_failed_does_not_charge_the_proxies() {
     let (_dir, pool) = temp_pool().await;
@@ -1443,6 +1444,16 @@ async fn a_batch_where_every_tunnel_failed_does_not_charge_the_proxies() {
             row.last_t2_failed_at.is_some(),
             "proxy {id} must be stamped unverified"
         );
+        // The uncharged verdict has to be visible: a `t2` failure row that
+        // never touched the fail budget is indistinguishable from a
+        // charged one otherwise
+        assert_eq!(
+            count_probe_results(&pool, id, Some("t2_unverified"), Some(false)).await,
+            1,
+            "proxy {id}: the withdrawn verdict must be journaled"
+        );
+        let error = last_probe_error(&pool, id, Some("t2_unverified")).await;
+        assert!(error.contains("test endpoint is suspect"), "{error}");
     }
 
     // The attempts are journaled all the same: the recency queue keeps
@@ -1453,6 +1464,156 @@ async fn a_batch_where_every_tunnel_failed_does_not_charge_the_proxies() {
             .await
             .unwrap();
     assert_eq!(attempts, 2, "both attempts must be journaled");
+}
+
+/// The suspect-batch rule shields a proxy from a verdict it never got,
+/// not from a second one: a blocked endpoint can explain a first failure,
+/// but a proxy that already carries a real T2 failure is charged even in
+/// a batch where every tunnel failed. Without it a dead tunnel sat behind
+/// an unreachable endpoint forever, uncharged and unquarantined.
+#[tokio::test]
+async fn a_suspect_batch_charges_proxies_that_already_failed_t2() {
+    let (_dir, pool) = temp_pool().await;
+
+    // The mock engine fails every delay check
+    let meow_addr = spawn_mock_meow(|| async {
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"message":"An error occurred in the delay test"})),
+        )
+    })
+    .await;
+
+    let repeat = seed_proxy(&pool, "vless", "127.0.0.1", 443, "ready").await;
+    let fresh = seed_proxy(&pool, "vless", "127.0.0.1", 443, "ready").await;
+    // The earlier verdict of the repeat offender, an hour before the batch
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, error, probe_kind)
+         VALUES (?, ?, 0, 'invalid credential', 't2')",
+    )
+    .bind(repeat)
+    .bind(now_ts() - 3600)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (_dir, config) = test_config_with_dir(3, &meow_addr);
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    probe_t2_batch(ctx.clone(), &[], test_cycle(&ctx.config))
+        .await
+        .unwrap();
+
+    let row = proxies::get_by_id(&pool, repeat).await.unwrap().unwrap();
+    assert_eq!(
+        row.fail_count, 1,
+        "a proxy that already failed a T2 check is charged, endpoint or not"
+    );
+    assert!(row.last_t2_failed_at.is_some());
+    assert_eq!(
+        count_probe_results(&pool, repeat, Some("t2_unverified"), None).await,
+        0,
+        "a charged verdict is not withdrawn"
+    );
+
+    let row = proxies::get_by_id(&pool, fresh).await.unwrap().unwrap();
+    assert_eq!(
+        row.fail_count, 0,
+        "a first failure stays the endpoint's verdict"
+    );
+    assert_eq!(row.status, "alive");
+    assert_eq!(
+        count_probe_results(&pool, fresh, Some("t2_unverified"), Some(false)).await,
+        1
+    );
+}
+
+/// A T1 quarantine recheck cannot see the tunnel, so it must not hand a
+/// proxy quarantined by T2 failures a fresh fail budget: the row returns
+/// to `alive` with its counter intact and the next T2 failure puts it
+/// straight back into quarantine. With a clean slate on every revival a
+/// tunnel-dead proxy whose port answers cycled between `quarantine` and
+/// `alive` forever.
+#[tokio::test]
+async fn a_t1_revival_does_not_clear_a_t2_fail_budget() {
+    let (_dir, pool) = temp_pool().await;
+
+    // A live listener: the T1 recheck succeeds
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = match tcp.accept().await {
+                Ok(ok) => ok,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    // Every delay check fails: the tunnel is dead while the port answers
+    let meow_addr = spawn_mock_meow(|| async {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"message":"invalid credential"})),
+        )
+    })
+    .await;
+
+    // Quarantined by two T2 failures, the last one the newest row of its
+    // journal, and already due for a recheck
+    let id = seed_proxy(&pool, "vless", "127.0.0.1", port, "quarantine").await;
+    sqlx::query(
+        "UPDATE proxies SET fail_count = 2, quarantined_at = 100, ladder_at = 200,
+             ladder_step = 0, last_t2_failed_at = 150 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, error, probe_kind)
+         VALUES (?, 150, 0, 'invalid credential', 't2')",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (_dir, config) = test_config_with_dir(2, &meow_addr);
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    run_cycle(ctx.clone()).await.unwrap();
+
+    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(row.status, "alive", "the T1 recheck revives the row");
+    assert_eq!(
+        row.fail_count, 2,
+        "a T1 success must not wipe a T2 fail budget"
+    );
+    assert!(
+        row.last_t2_failed_at.is_some(),
+        "the outstanding T2 verdict stays stamped"
+    );
+    assert_eq!(row.ladder_at, None, "the quarantine schedule clears");
+    assert_eq!(row.ladder_step, 0);
+
+    // The next T2 failure finds the budget intact and quarantines again
+    run_cycle(ctx).await.unwrap();
+    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(row.status, "quarantine");
+    assert!(row.ladder_at.is_some());
 }
 
 /// The meow.yaml mode is re-asserted on every write: a pre-existing file

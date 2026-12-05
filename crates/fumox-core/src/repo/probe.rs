@@ -463,6 +463,42 @@ pub async fn last_failed_kind(pool: &DbPool, proxy_id: i64) -> crate::Result<Opt
     Ok(row.map(|(kind,)| kind))
 }
 
+/// The ids of `ids` that already carry a failed T2 *verdict* older than
+/// `before`. An unverified attempt does not count: no verdict was ever
+/// produced for it, so it cannot make a later failure a repeat.
+///
+/// Feeds the suspect-batch rule: a batch in which every tunnel failed is
+/// a verdict about the test endpoint, but a proxy that already failed a
+/// real T2 check is not shielded by it a second time.
+pub async fn ids_with_t2_failure_before(
+    pool: &DbPool,
+    ids: &[i64],
+    before: i64,
+) -> crate::Result<Vec<i64>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for chunk in ids.chunks(JOURNAL_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT DISTINCT proxy_id FROM probe_results
+             WHERE ok = 0 AND probe_kind = ? AND checked_at < ?
+               AND proxy_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(T2_KIND)
+            .bind(before);
+        for id in chunk {
+            query = query.bind(*id);
+        }
+        for (id,) in query.fetch_all(pool).await? {
+            found.push(id);
+        }
+    }
+    Ok(found)
+}
+
 /// Aggregate the most common probe failure reasons (`probe_results.error`)
 /// over a rolling time window, ordered by hit count descending (the
 /// admin dashboard's Top Failure Reasons widget). `since_ts` is the
@@ -1343,5 +1379,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    /// Only a real verdict counts as an earlier T2 failure, and only one
+    /// older than the batch that asks: the batch journals its own `t2`
+    /// rows while the checks run, so a lookup that ignored the bound
+    /// would call every row of the batch a repeat offender.
+    #[tokio::test]
+    async fn earlier_t2_failures_are_found_only_below_the_bound() {
+        let (_dir, pool) = temp_pool().await;
+        let repeat = insert_proxy(&pool, "fp-r1", "vless", "alive", true).await;
+        let unverified = insert_proxy(&pool, "fp-r2", "vless", "alive", true).await;
+        let succeeded = insert_proxy(&pool, "fp-r3", "vless", "alive", true).await;
+        let fresh = insert_proxy(&pool, "fp-r4", "vless", "alive", true).await;
+
+        for (id, checked_at, ok, kind) in [
+            (repeat, 1000, false, T2_KIND),
+            // The batch's own failure, at the bound: not an earlier verdict
+            (repeat, 2000, false, T2_KIND),
+            // No verdict was ever produced for this row
+            (unverified, 1000, false, T2_UNVERIFIED_KIND),
+            (succeeded, 1000, true, T2_KIND),
+            // A T1 failure is not a tunnel verdict
+            (fresh, 1000, false, "tcp"),
+        ] {
+            sqlx::query(
+                "INSERT INTO probe_results (proxy_id, checked_at, ok, probe_kind)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(checked_at)
+            .bind(ok)
+            .bind(kind)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let ids = [repeat, unverified, succeeded, fresh];
+        let mut found = ids_with_t2_failure_before(&pool, &ids, 2000).await.unwrap();
+        found.sort_unstable();
+        assert_eq!(found, vec![repeat]);
+        assert!(
+            ids_with_t2_failure_before(&pool, &[], 2000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

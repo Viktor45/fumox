@@ -93,10 +93,11 @@ impl BatchGuard {
 }
 
 /// The T2 verdicts of one batch, collected while the checks run and
-/// settled when the batch is over. The fail ladder is charged only when
-/// the batch produced at least one success: a batch in which *every*
-/// tunnel failed says more about the test endpoint than about the proxies,
-/// and is stamped unverified the way a meow-rs outage is.
+/// settled when the batch is over. The fail ladder is charged when the
+/// batch produced at least one success: a batch in which *every* tunnel
+/// failed says more about the test endpoint than about the proxies, and
+/// is stamped unverified the way a meow-rs outage is — except for the
+/// rows that already carry a real T2 failure, which are charged anyway.
 struct T2Verdicts {
     successes: AtomicUsize,
     failures: std::sync::Mutex<Vec<T2Failure>>,
@@ -2582,6 +2583,12 @@ async fn perform_quarantine_check(
 /// Journal the successful recheck and revive the proxy. The revival check
 /// is T1 (TCP/TLS), so the proxy returns to the plain `alive` tier; the
 /// next successful T2 promotes it to `ready`.
+///
+/// The fail budget survives a revival that follows a T2 failure: a T1
+/// recheck cannot see the tunnel, so a clean slate here handed a
+/// tunnel-dead proxy a fresh budget every ladder round and it cycled
+/// between `quarantine` and `alive` forever. Same strict T2 priority the
+/// regular T1 lane applies (see [`perform_t1_check`]).
 async fn record_revival_success(
     ctx: &Context,
     id: i64,
@@ -2603,12 +2610,19 @@ async fn record_revival_success(
         },
     )
     .await;
+    let reset = match probe_repo::last_failed_kind(&ctx.pool, id).await {
+        Ok(kind) => !kind.as_deref().is_some_and(probe_repo::is_t2_kind),
+        Err(error) => {
+            tracing::warn!(id, %error, "last-failure lookup failed; keeping fail counter");
+            false
+        }
+    };
     match proxies::check_succeeded(
         &ctx.pool,
         id,
         now,
         Some(latency),
-        true,
+        reset,
         fumox_core::models::ProxyStatus::Alive,
     )
     .await
@@ -3024,9 +3038,12 @@ async fn probe_t2_batch(
 /// would empty a healthy pool because of one bad endpoint. Such a batch
 /// stamps the rows unverified, the way a meow-rs outage does.
 ///
-/// A single failure is charged: one proxy that cannot reach the endpoint
-/// is a verdict about that proxy, and the ladder is the only thing that
-/// retires it.
+/// The endpoint can explain a first failure, not a repeat: a proxy that
+/// already carries a real T2 failure against it is charged even here,
+/// otherwise a blocked endpoint shields a dead tunnel indefinitely. A
+/// single failure is always charged — one proxy that cannot reach the
+/// endpoint is a verdict about that proxy, and the ladder is the only
+/// thing that retires it.
 async fn settle_t2_failures(
     ctx: &Context,
     verdicts: &T2Verdicts,
@@ -3039,22 +3056,74 @@ async fn settle_t2_failures(
     if failures.is_empty() {
         return;
     }
-    if endpoint_suspect(verdicts, failures.len()) {
-        tracing::warn!(
-            failures = failures.len(),
-            test_url = %test_url,
-            "every T2 check of the batch failed the tunnel: the test endpoint is suspect, \
-             the proxies were not charged"
-        );
-        stamp_batch_unverified(&ctx.pool, &failures).await;
+    if !endpoint_suspect(verdicts, failures.len()) {
+        charge_t2_failures(&ctx.pool, &failures, fail_limit, min_secs, spread_secs).await;
         return;
     }
-    charge_t2_failures(&ctx.pool, &failures, fail_limit, min_secs, spread_secs).await;
+    let repeat = repeat_t2_offenders(&ctx.pool, &failures).await;
+    let (charged, unverified): (Vec<T2Failure>, Vec<T2Failure>) = failures
+        .into_iter()
+        .partition(|failure| repeat.contains(&failure.id));
+    tracing::warn!(
+        failures = charged.len() + unverified.len(),
+        charged = charged.len(),
+        test_url = %test_url,
+        "every T2 check of the batch failed the tunnel: the test endpoint is suspect, \
+         only the proxies that already failed a T2 check are charged"
+    );
+    if !charged.is_empty() {
+        charge_t2_failures(&ctx.pool, &charged, fail_limit, min_secs, spread_secs).await;
+    }
+    if !unverified.is_empty() {
+        stamp_batch_unverified(&ctx.pool, &unverified).await;
+    }
+}
+
+/// The ids of a suspect batch that already carry a real T2 failure from an
+/// earlier cycle. The batch's own `t2` rows are journaled while the checks
+/// run, so the bound is the oldest attempt of the batch and the lookup is
+/// strictly older than that. A lookup error keeps every row uncharged:
+/// charging on a guess would empty a healthy pool over one bad endpoint.
+async fn repeat_t2_offenders(
+    pool: &DbPool,
+    failures: &[T2Failure],
+) -> std::collections::HashSet<i64> {
+    let before = failures
+        .iter()
+        .map(|failure| failure.now)
+        .min()
+        .unwrap_or_else(now_ts);
+    let ids: Vec<i64> = failures.iter().map(|failure| failure.id).collect();
+    match probe_repo::ids_with_t2_failure_before(pool, &ids, before).await {
+        Ok(found) => found.into_iter().collect(),
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the earlier T2 verdicts; nothing is charged");
+            std::collections::HashSet::new()
+        }
+    }
 }
 
 /// Stamp the rows of a suspect batch unverified: no verdict was possible,
-/// so no fail budget is charged.
+/// so no fail budget is charged. The withdrawal is journaled as
+/// `t2_unverified` next to the `t2` row the check already wrote, the only
+/// record that tells a charged failure from an uncharged one.
 async fn stamp_batch_unverified(pool: &DbPool, failures: &[T2Failure]) {
+    const REASON: &str = "the whole T2 batch failed the tunnel: the test endpoint is suspect, \
+                          the failure was not charged";
+    let entries: Vec<ProbeResultEntry<'_>> = failures
+        .iter()
+        .map(|failure| ProbeResultEntry {
+            proxy_id: failure.id,
+            checked_at: failure.now,
+            ok: false,
+            latency_ms: None,
+            error: Some(REASON),
+            probe_kind: T2_UNVERIFIED_KIND,
+        })
+        .collect();
+    if let Err(error) = probe_repo::insert_many(pool, &entries).await {
+        tracing::error!(%error, "failed to journal the suspect T2 batch");
+    }
     let ids: Vec<i64> = failures.iter().map(|failure| failure.id).collect();
     if let Err(error) = proxies::check_engine_unavailable_batch(pool, &ids, now_ts()).await {
         tracing::warn!(%error, "failed to stamp the T2 engine fault");

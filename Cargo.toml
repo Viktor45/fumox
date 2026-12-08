@@ -136,6 +136,27 @@ askama = { version = "0.16", default-features = false, features = [
     "urlencode",
 ] }
 
+[workspace.lints.rust]
+# No new unsafe code in the crates that have none. `fumox-core` is the one
+# crate that legitimately calls into libc and the SQLite C API, so it opts
+# out of this lint in its own `[lints]` table and is held to the clippy
+# safety-documentation lints below instead.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# These two apply under `cargo clippy` only — cargo does not pass them to a
+# plain `cargo build`, so they gate CI's `cargo clippy --all-targets --
+# -D warnings`, not the compiler.
+#
+# Every public unsafe fn must document its contract. Already warn-by-default,
+# so `-D warnings` covered it in CI; stating it makes the intent explicit.
+missing_safety_doc = "deny"
+# Every unsafe block must carry a `// SAFETY:` comment on the line directly
+# above it. `undocumented_unsafe_blocks` is in clippy's `restriction` group
+# and is allow-by-default, so without this table CI's `-D warnings` lets an
+# undocumented `unsafe` block through.
+undocumented_unsafe_blocks = "deny"
+
 [profile.release]
 lto = "thin"
 strip = true

@@ -2552,8 +2552,8 @@ mod tests {
         assert_eq!(cfg.retention.probe_results_days, 5);
 
         // A variable naming a missing file is an operator typo, loud
-        // SAFETY: see above
         let missing = dir.join("missing.toml");
+        // SAFETY: see above
         unsafe { std::env::set_var(CONFIG_PATH_ENV, &missing) };
         let err = load_config(None).unwrap_err();
         assert!(
@@ -3607,9 +3607,9 @@ probe_results_days = 7
 
         // The environment override: `FUMOX_FETCH__IP_FAMILY` wins over
         // the file, exactly like for every other key
+        let _guard = env_mutex().lock();
         // SAFETY: every touch of FUMOX_* across the test suite is
         // serialized by `env_mutex`
-        let _guard = env_mutex().lock();
         unsafe { std::env::set_var("FUMOX_FETCH__IP_FAMILY", "ipv6") };
         let cfg = load(Some(&file)).expect("the env override must load");
         assert_eq!(
@@ -3641,9 +3641,9 @@ probe_results_days = 7
         let loaded = load(Some(&file)).expect("the ttl key must load");
         assert_eq!(loaded.config.geo.cache_ttl_secs, 600);
 
+        let _guard = env_mutex().lock();
         // SAFETY: every touch of FUMOX_* across the test suite is
         // serialized by `env_mutex`
-        let _guard = env_mutex().lock();
         unsafe { std::env::set_var("FUMOX_GEO__CACHE_TTL_SECS", "120") };
         let loaded = load(Some(&file)).expect("the env override must load");
         assert_eq!(

@@ -744,7 +744,16 @@ async fn sse_step(
     receiver: &mut tokio::sync::broadcast::Receiver<crate::events::Event>,
     lifetime: Pin<&mut tokio::time::Sleep>,
 ) -> SseStep {
+    // `biased` with the cap first: an elapsed sleep stays ready on every
+    // later poll and a busy bus keeps `recv()` ready on every iteration,
+    // so a random branch order lets the connection outlive the cap under
+    // steady traffic — the case the cap exists for. The cap is the
+    // shutdown future of this select, and tokio's own guidance is to poll
+    // it before the stream that may never go quiet. `recv()` stays cancel
+    // safe, so losing the poll race to the cap drops no event.
     tokio::select! {
+        biased;
+        _ = lifetime => SseStep::Rotate(rotate_event()),
         event = receiver.recv() => match event {
             Ok(event) => SseStep::Event(event),
             // Lagged: the consumer lost events, not state, every fetch.*
@@ -760,7 +769,6 @@ async fn sse_step(
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => SseStep::Closed,
         },
-        _ = lifetime => SseStep::Rotate(rotate_event()),
     }
 }
 
@@ -990,5 +998,55 @@ mod tests {
             }
             other => panic!("the next retained event must be delivered: {other:?}"),
         }
+    }
+
+    /// Regression: the lifetime cap has to win against a bus that is
+    /// always ready. An elapsed `Sleep` stays ready on every later poll,
+    /// and a `recv()` on a bus that always holds an unread event is ready
+    /// on every iteration too, so an unbiased `select!` lets the cap lose
+    /// the coin flip step after step and the connection outlives
+    /// `SSE_MAX_CONNECTION_LIFETIME` under steady traffic — the one case
+    /// the cap exists for. One step only catches that half the time, so
+    /// the run below counts every step that forwarded an event instead of
+    /// rotating, against a bus that never runs dry.
+    #[tokio::test(start_paused = true)]
+    async fn the_cap_wins_over_a_bus_that_is_always_ready() {
+        // 64 unread events in a 128-slot ring: `recv()` is ready on every
+        // step below, and no step can lag
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::events::Event>(128);
+        for i in 0..64 {
+            tx.send(crate::events::Event {
+                name: "fetch.done",
+                data: serde_json::json!({ "i": i }),
+            })
+            .unwrap();
+        }
+        let lifetime = tokio::time::sleep(SSE_MAX_CONNECTION_LIFETIME);
+        tokio::pin!(lifetime);
+        // Past the deadline before the first step: steady traffic is
+        // exactly the state where both branches are ready from here on
+        let started = tokio::time::Instant::now();
+        tokio::time::advance(SSE_MAX_CONNECTION_LIFETIME + Duration::from_secs(1)).await;
+        assert!(
+            started.elapsed() > SSE_MAX_CONNECTION_LIFETIME,
+            "the clock must be past the deadline before the steps"
+        );
+
+        let mut forwarded_past_the_cap = 0usize;
+        for _ in 0..64 {
+            match sse_step(&mut rx, lifetime.as_mut()).await {
+                // Counted, not `break`: the stream ends on this step, so a
+                // step that forwards an event past the deadline is exactly
+                // the overrun this test exists to rule out
+                SseStep::Rotate(_) => {}
+                SseStep::Event(_) => forwarded_past_the_cap += 1,
+                other => panic!("a never-dry bus neither lags nor closes: {other:?}"),
+            }
+        }
+        assert_eq!(
+            forwarded_past_the_cap, 0,
+            "the cap must win every step once the deadline has passed: \
+             {forwarded_past_the_cap} of 64 steps forwarded an event after it"
+        );
     }
 }

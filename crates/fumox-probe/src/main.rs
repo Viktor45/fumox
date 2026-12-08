@@ -381,10 +381,28 @@ impl Context {
     /// Push the next T2 retry further into the future (capped exponential)
     /// and mirror the state into `meta`, so a restart resumes the pause.
     async fn backoff_meow(&self) {
-        let backoff = self.meow_backoff_secs.load(Ordering::Relaxed);
         let max = i64::try_from(self.config.meow.backoff_max_secs).unwrap_or(i64::MAX);
-        let next = backoff.saturating_mul(2).min(max);
-        self.meow_backoff_secs.store(next, Ordering::Relaxed);
+        // Read-modify-write, not load/store: the detached tail of a tunnel
+        // batch can arm the backoff while the next cycle's lanes arm it too,
+        // and two callers that both read the same length would store the
+        // same next one, escalating the outage by one step instead of two.
+        // The previous length is what `retry_at` is built from, so it comes
+        // from the same atomic step that stored the new one.
+        let mut backoff = self.meow_backoff_secs.load(Ordering::Relaxed);
+        let next = loop {
+            let next = backoff.saturating_mul(2).min(max);
+            match self.meow_backoff_secs.compare_exchange(
+                backoff,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                // Another caller armed the backoff in between: its step is
+                // kept and this one starts again from the length it left
+                Err(current) => backoff = current,
+            }
+        };
         let retry_at = now_ts().saturating_add(backoff);
         self.meow_retry_at.store(retry_at, Ordering::Relaxed);
         tracing::warn!(
@@ -2704,8 +2722,28 @@ async fn prepare_engine_config(
         secret,
     )
     .map_err(|error| anyhow::anyhow!("cannot generate the meow config: {error}"))?;
-    write_meow_config(&ctx.config.meow.config_path, &generated.yaml)?;
+    write_meow_config_offloaded(ctx.config.meow.config_path.clone(), generated.yaml.clone())
+        .await?;
     Ok(generated)
+}
+
+/// [`write_meow_config`] on the blocking pool.
+///
+/// The write is filesystem work from end to end (create, write, fsync,
+/// rename, a second fsync on the directory), and running it inside the
+/// future would occupy the runtime worker that polls this batch for its
+/// whole duration: every other task of that worker — the tunnel checks of
+/// the batch that is already running, the heartbeat — waits behind two
+/// fsyncs, and a refused reload repeats the write up to log2(n) times per
+/// batch ([`split_or_abort_reload`]). The whole sequence stays in one
+/// closure, so the temporary file, its fsync and the rename onto the
+/// target cannot be interleaved with anything else.
+///
+/// `spawn_blocking` needs owned data, so the path and the document move in.
+async fn write_meow_config_offloaded(path: std::path::PathBuf, yaml: String) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || write_meow_config(&path, &yaml))
+        .await
+        .map_err(|error| anyhow::anyhow!("the meow config write task did not finish: {error}"))?
 }
 
 /// The speed-measurement plan of one T2 batch: the rows whose

@@ -63,19 +63,80 @@ pub fn redact_query(query: &str) -> String {
 /// credential-bearing query pair from a URL string. Applied on every path
 /// where a URL, or an error text embedding one, reaches the tracing log,
 /// `fetch_log` or `sources.last_error`.
+///
+/// Total by construction: whatever the input looks like, no credential
+/// reaches the output. The parsed form is used only once both setters
+/// reported success, because they refuse with `Err(())` on every shape
+/// without an authority (`mailto:`) and on `file:`, and a refusal leaves
+/// the credentials in place. The shapes `Url::parse` rejects (`file://`
+/// with an `@` in the host, a hostless `http://user:pass@/path`, a stray
+/// space in the host) and the refused ones take the textual path instead,
+/// which keeps the rest of the string as the diagnostics.
 pub fn redact_url(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(mut parsed) => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            if let Some(query) = parsed.query() {
-                parsed.set_query(Some(&redact_query(query)));
-            }
-            parsed.to_string()
-        }
-        // Not a URL (the error text embedded something else), nothing to leak
-        Err(_) => url.to_string(),
+    let Ok(mut parsed) = Url::parse(url) else {
+        return redact_unparsed(url);
+    };
+    if parsed.set_username("").is_err() || parsed.set_password(None).is_err() {
+        return redact_unparsed(url);
     }
+    if let Some(query) = parsed.query() {
+        parsed.set_query(Some(&redact_query(query)));
+    }
+    parsed.to_string()
+}
+
+/// Redaction of a URL-shaped string whose structure cannot be trusted:
+/// the userinfo-looking head is dropped and the credential-bearing query
+/// values are masked, the rest is kept byte for byte.
+fn redact_unparsed(url: &str) -> String {
+    mask_query(&strip_text_userinfo(url))
+}
+
+/// The offset just after the colon of the scheme `text` starts with, or
+/// `None` when it does not start with one (RFC 3986: `ALPHA *( ALPHA /
+/// DIGIT / "+" / "-" / "." )`).
+fn scheme_end(text: &str) -> Option<usize> {
+    let colon = text.find(':')?;
+    let mut scheme = text[..colon].chars();
+    if !scheme.next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    scheme
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .then_some(colon + 1)
+}
+
+/// Drop everything between `start` and the `@` that closes the head of a
+/// URL-shaped string, when that head carries one. The head ends at the
+/// first path, query or fragment delimiter.
+fn strip_head(text: &str, start: usize) -> String {
+    let head = &text[start..];
+    let head_end = head.find(['/', '?', '#']).unwrap_or(head.len());
+    let Some(at) = head[..head_end].rfind('@') else {
+        return text.to_string();
+    };
+    format!("{}{}", &text[..start], &text[start + at + 1..])
+}
+
+/// Drop the userinfo-looking head of a URL-shaped string.
+///
+/// Textual on purpose: the shapes that reach this path are the ones
+/// `Url::parse` rejects or whose setters refuse, so there is no parsed
+/// form to edit. Two heads can carry a credential, and both are stripped:
+/// the one after a `://` (which covers a URL embedded in an error text as
+/// well as one at the start of the string) and the one after the colon of
+/// an opaque scheme (`mailto:`), which has no `//` to anchor on. The two
+/// never fight: the slashes of a `scheme://` URL close the second head
+/// before any `@`.
+fn strip_text_userinfo(text: &str) -> String {
+    let mut stripped = text.to_string();
+    if let Some(idx) = stripped.find("://") {
+        stripped = strip_head(&stripped, idx + 3);
+    }
+    if let Some(after_colon) = scheme_end(&stripped) {
+        stripped = strip_head(&stripped, after_colon);
+    }
+    stripped
 }
 
 /// The span of a URL's userinfo: the byte range of the `user:pass` part
@@ -149,6 +210,78 @@ mod tests {
             redact_url("https://example.com/sub?token&ok=1"),
             "https://example.com/sub?token&ok=1"
         );
+    }
+
+    /// `redact_url` is total: whatever the input looks like, no credential
+    /// survives into the output. The shapes below are the ones that used
+    /// to leak, because neither path of the old body verified that the
+    /// userinfo was gone:
+    ///
+    /// * `Url::parse` rejects them, and the `Err` arm returned the input
+    ///   verbatim — `file://user:pass@host/x` trips idna on the `@` in the
+    ///   host, `http://user:pass@/path` has an empty host, a stray space
+    ///   breaks the host;
+    /// * the setters refuse them with `Err(())` (`mailto:` has no
+    ///   authority, so `has_host()` is false) and the parsed form kept the
+    ///   credentials.
+    ///
+    /// The rest of the string is kept, because the redacted URL is what
+    /// tells the operator which mirror or feed failed.
+    #[test]
+    fn redact_url_never_returns_the_credentials_whatever_the_shape() {
+        for (input, secrets) in [
+            ("mailto:user:SECRET@example.com", &["SECRET"][..]),
+            ("file://user:SECRET@host/x", &["SECRET"][..]),
+            ("http://user:SECRET@/path", &["SECRET"][..]),
+            (
+                "http://user:SECRET@exa mple.com/x?token=TOPSECRET",
+                &["SECRET", "TOPSECRET"][..],
+            ),
+            // A credential in the head of an opaque scheme that has no
+            // query, and one that does
+            (
+                "mailto:user:SECRET@example.com?token=TOPSECRET",
+                &["SECRET", "TOPSECRET"][..],
+            ),
+            // An opaque scheme whose query carries a URL of its own: the
+            // head of the opaque scheme is not the head of that URL
+            (
+                "mailto:user:SECRET@example.com?next=http://a:TOPSECRET@host/x",
+                &["SECRET", "TOPSECRET"][..],
+            ),
+            // A URL embedded in an error text, with and without a
+            // scheme-shaped word in front of it
+            ("error for url (http://user:SECRET@host/x)", &["SECRET"][..]),
+            (
+                "Note: fetch http://user:SECRET@host/x failed",
+                &["SECRET"][..],
+            ),
+            // The password without a username
+            ("http://:SECRET@example.com/x", &["SECRET"][..]),
+        ] {
+            let redacted = redact_url(input);
+            for secret in secrets {
+                assert!(
+                    !redacted.contains(secret),
+                    "{input} leaked {secret}: {redacted}"
+                );
+            }
+        }
+
+        // The diagnostics survive: the host and the parameter names stay,
+        // only the credential-bearing values are dropped
+        assert_eq!(
+            redact_url("http://user:SECRET@exa mple.com/x?token=TOPSECRET&page=2"),
+            "http://exa mple.com/x?token=[redacted]&page=2"
+        );
+        assert_eq!(redact_url("file://user:SECRET@host/x"), "file://host/x");
+        assert_eq!(redact_url("http://user:SECRET@/path"), "http:///path");
+        assert_eq!(
+            redact_url("mailto:user:SECRET@example.com"),
+            "mailto:example.com"
+        );
+        // A non-URL that carries no credential is still untouched
+        assert_eq!(redact_url("not a url"), "not a url");
     }
 
     /// The spans the admin handlers splice on: the userinfo is the part

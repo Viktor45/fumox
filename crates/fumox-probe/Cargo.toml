@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# The crate has no unsafe code, so it inherits the workspace gate as-is:
+# `unsafe_code = "deny"` plus the clippy safety-documentation lints.
+[lints]
+workspace = true
+
 [dependencies]
 fumox-core = { workspace = true }
 tokio = { workspace = true }

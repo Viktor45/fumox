@@ -353,6 +353,12 @@ instead of waiting for the random sample. #}
       </tbody>
     </table>
   </div>
+  {#- The Egress and Speed header tooltips exist only on hover, which a
+      touch device cannot open; both facts (what the egress values are,
+      what the speed column measures) are duplicated as visible text
+      under the table, like the legend of proxies/_history.html. -#}
+  <p class="hint">{{ self.t("px.egress_hint") }}</p>
+  <p class="hint">{{ self.t("px.speed_filter_label") }}</p>
   {% endif %}
 
   {# Numbered pager: every link carries the page, the page size and the

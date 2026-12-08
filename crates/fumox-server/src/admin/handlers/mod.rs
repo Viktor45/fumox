@@ -64,12 +64,13 @@ struct DashboardTemplate {
     server_cycle_corrupt: bool,
     recent_errors: Vec<SourceErrorRow>,
     /// The source-errors read failed: the block renders empty with an
-    /// inline note instead of failing the whole page.
-    recent_errors_unavailable: bool,
+    /// inline note naming the class of the failure instead of failing
+    /// the whole page. `None` when the read succeeded.
+    recent_errors_error: Option<String>,
     sources: Vec<SourceStatRow>,
     /// The per-source health read failed; same degradation as
-    /// [`Self::recent_errors_unavailable`].
-    sources_unavailable: bool,
+    /// [`Self::recent_errors_error`].
+    sources_error: Option<String>,
     top_alive: Vec<TopAliveRow>,
     /// The fastest measured `ready` proxies, speed_mbps descending.
     top_fastest: Vec<TopFastestRow>,
@@ -271,7 +272,7 @@ pub async fn dashboard(State(state): State<AdminState>, headers: HeaderMap) -> R
 /// to the finished 500 response with the failed query's name in the log,
 /// so the `?`s stay one-liners; the two triage widgets (source errors,
 /// per-source health) degrade on their own instead
-/// ([`DashboardTemplate::recent_errors_unavailable`]).
+/// ([`DashboardTemplate::recent_errors_error`]).
 #[allow(clippy::result_large_err)] // the Err is a finished Response, by design
 async fn dashboard_inner(
     state: &AdminState,
@@ -300,7 +301,7 @@ async fn dashboard_inner(
     ) = dashboard_counters(state, headers, &mut tx, day_ago).await?;
     let proxy_counts = aggregates.counts.clone();
     let (latency_min, latency_avg) = (aggregates.latency_min, aggregates.latency_avg);
-    let ((recent_errors, recent_errors_unavailable), (sources, sources_unavailable)) =
+    let ((recent_errors, recent_errors_error), (sources, sources_error)) =
         dashboard_triage_widgets(&mut tx, top_n.as_i64()).await;
     let (top_alive, top_fastest, schemes, countries) =
         dashboard_splits(state, headers, &mut tx, top_n.as_i64()).await?;
@@ -331,9 +332,9 @@ async fn dashboard_inner(
         server_cycle_age_secs,
         server_cycle_corrupt,
         recent_errors,
-        recent_errors_unavailable,
+        recent_errors_error,
         sources,
-        sources_unavailable,
+        sources_error,
         top_alive,
         top_fastest,
         schemes,
@@ -405,12 +406,16 @@ async fn dashboard_counters(
 
 /// The two triage widgets: they read the same snapshot but degrade
 /// independently; a failed read leaves its block empty with an inline
-/// note (`*_unavailable`) instead of taking the screen down.
+/// note naming the class of the failure (`*_error`) instead of taking
+/// the screen down.
 async fn dashboard_triage_widgets(
     conn: &mut sqlx::SqliteConnection,
     limit: i64,
-) -> ((Vec<SourceErrorRow>, bool), (Vec<SourceStatRow>, bool)) {
-    let (recent_errors, recent_errors_unavailable): (Vec<SourceErrorRow>, bool) =
+) -> (
+    (Vec<SourceErrorRow>, Option<String>),
+    (Vec<SourceStatRow>, Option<String>),
+) {
+    let (recent_errors, recent_errors_error): (Vec<SourceErrorRow>, Option<String>) =
         match sqlx::query_as(
             "SELECT id, name, error_class, last_error, last_fetched_at FROM sources
              WHERE error_class IS NOT NULL
@@ -420,29 +425,74 @@ async fn dashboard_triage_widgets(
         .fetch_all(&mut *conn)
         .await
         {
-            Ok(rows) => (rows, false),
+            Ok(rows) => (rows, None),
             Err(err) => {
                 tracing::warn!(error = %err, "the dashboard source-errors widget failed to load");
-                (Vec::new(), true)
+                (Vec::new(), Some(load_failure_reason(&err.into())))
             }
         };
 
-    let (sources, sources_unavailable): (Vec<SourceStatRow>, bool) = match source_health_split(
+    let (sources, sources_error): (Vec<SourceStatRow>, Option<String>) = match source_health_split(
         &mut *conn,
     )
     .await
     {
-        Ok(rows) => (rows, false),
+        Ok(rows) => (rows, None),
         Err(err) => {
             tracing::warn!(error = %err, "the dashboard per-source health widget failed to load");
-            (Vec::new(), true)
+            (Vec::new(), Some(load_failure_reason(&err)))
         }
     };
 
     (
-        (recent_errors, recent_errors_unavailable),
-        (sources, sources_unavailable),
+        (recent_errors, recent_errors_error),
+        (sources, sources_error),
     )
+}
+
+/// What a degraded triage widget tells the operator: the class of the
+/// failure. The database's own message names columns, tables and file
+/// paths, so it stays in the `tracing::warn!` line each branch writes;
+/// the page gets the class, which is what can be acted on without
+/// quoting the schema back at the operator.
+fn load_failure_reason(err: &fumox_core::Error) -> String {
+    let sqlx_err = match err {
+        fumox_core::Error::Sqlx(err) => err,
+        fumox_core::Error::Migration(_) => return "database migration error".to_string(),
+        _ => return "database error".to_string(),
+    };
+    match sqlx_err {
+        sqlx::Error::Database(db) => {
+            // sqlx reports the *extended* SQLite result code as a decimal
+            // string; its low byte is the primary result code, and the
+            // primary code is the class of the failure
+            // (https://www.sqlite.org/rescode.html).
+            let primary = db
+                .code()
+                .as_deref()
+                .and_then(|code| code.parse::<i32>().ok())
+                .map(|code| code & 0xff);
+            match primary {
+                Some(1) => "SQL logic error",                   // SQLITE_ERROR
+                Some(5) => "database is locked",                // SQLITE_BUSY
+                Some(6) => "table is locked",                   // SQLITE_LOCKED
+                Some(7) => "out of memory",                     // SQLITE_NOMEM
+                Some(8) => "read-only database",                // SQLITE_READONLY
+                Some(10) => "disk I/O error",                   // SQLITE_IOERR
+                Some(11) => "database disk image is malformed", // SQLITE_CORRUPT
+                Some(13) => "database or disk is full",         // SQLITE_FULL
+                Some(14) => "unable to open the database file", // SQLITE_CANTOPEN
+                Some(17) => "schema changed",                   // SQLITE_SCHEMA
+                Some(26) => "file is not a database",           // SQLITE_NOTADB
+                _ => "database error",
+            }
+            .to_string()
+        }
+        sqlx::Error::Io(_) => "connection I/O error".to_string(),
+        sqlx::Error::PoolTimedOut => "connection pool timeout".to_string(),
+        sqlx::Error::PoolClosed => "connection pool closed".to_string(),
+        _ => "unexpected read error".to_string(),
+    }
 }
 
 #[allow(clippy::result_large_err)] // the Err is a finished Response, by design
@@ -2029,6 +2079,85 @@ mod tests {
             .unwrap();
         let names: Vec<&str> = fastest.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, vec!["fp-fast", "fp-slow"]);
+    }
+
+    /// The dashboard page as the operator receives it, body included. A
+    /// degraded widget must never take the page down, so the status is
+    /// asserted here once for every degradation test below.
+    async fn dashboard_page(state: &AdminState) -> String {
+        let response = dashboard(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a degraded widget must not fail the whole page"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body readable");
+        String::from_utf8(bytes.to_vec()).expect("the page is UTF-8")
+    }
+
+    /// A triage widget that could not be read has to say why. The page
+    /// degrades (empty block, inline note) and the note names the class
+    /// of the failure — never the database's own text, which quotes the
+    /// schema back at the operator and belongs in the log line.
+    ///
+    /// Only the source-errors read breaks here: `sources.last_error` is
+    /// read by no other dashboard query, so the rest of the page is
+    /// unaffected and the note is this widget's alone.
+    #[tokio::test]
+    async fn a_failed_source_errors_read_names_the_failure_on_the_page() {
+        let (_dir, state) = crate::admin::test_admin_state(
+            fumox_core::config::AdminConfig::default(),
+            Default::default(),
+        )
+        .await;
+        sqlx::query("ALTER TABLE sources DROP COLUMN last_error")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let page = dashboard_page(&state).await;
+        let lang = state.locales.lang_from_headers(&HeaderMap::new());
+
+        assert!(
+            page.contains("SQL logic error"),
+            "the note must name the class of the failed read"
+        );
+        assert!(
+            !page.contains("last_error"),
+            "the page must not quote the database's own text"
+        );
+        assert!(
+            !page.contains(lang.t("dash.load_failed")),
+            "the note must carry the reason, not the bare catalog line"
+        );
+    }
+
+    /// Both triage reads keep the reason they failed with, so the note
+    /// can name it: a dropped error cannot be recovered downstream.
+    #[tokio::test]
+    async fn both_triage_widgets_keep_the_reason_their_read_failed_with() {
+        let (_dir, state) = crate::admin::test_admin_state(
+            fumox_core::config::AdminConfig::default(),
+            Default::default(),
+        )
+        .await;
+        // Both reads go through `sources`; every child table is empty, so
+        // the drop does not trip a foreign key
+        sqlx::query("DROP TABLE sources")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let mut conn = state.pool.acquire().await.unwrap();
+        let ((recent_errors, recent_errors_error), (sources, sources_error)) =
+            dashboard_triage_widgets(&mut conn, 10).await;
+
+        assert!(recent_errors.is_empty(), "{recent_errors:?}");
+        assert!(sources.is_empty(), "{sources:?}");
+        assert_eq!(recent_errors_error.as_deref(), Some("SQL logic error"));
+        assert_eq!(sources_error.as_deref(), Some("SQL logic error"));
     }
 
     /// The dashboard's SQL carries no status string literals: every

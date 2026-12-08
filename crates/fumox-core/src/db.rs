@@ -621,6 +621,9 @@ fn try_lock(path: &std::path::Path) -> LockAttempt {
         Ok(handle) => handle,
         Err(err) => return LockAttempt::Unavailable(err),
     };
+    // SAFETY: `handle` owns a valid descriptor for the lock file, and
+    // `LOCK_NB` makes the call return instead of blocking, so no other
+    // thread can be parked inside `flock` on this descriptor
     let rc = unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         return LockAttempt::Taken(handle);

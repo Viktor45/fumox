@@ -10,6 +10,21 @@ license.workspace = true
 # an example target, which warns about one source in two build targets.
 autoexamples = false
 
+# NOT `[lints] workspace = true`. Cargo rejects inheriting and overriding at
+# once ("cannot override `workspace.lints` in `lints`"), and this crate has to
+# override: it is the one place that legitimately reaches for libc and the
+# SQLite C API (the file locks in `config_writer`/`db`, and the authorizer in
+# `sqlite_guard`), so the workspace's `unsafe_code = "deny"` would break the
+# build outright. `unsafe_code` is therefore left at its rustc default of
+# `allow`, and both safety-documentation lints are restated here instead.
+#
+# `undocumented_unsafe_blocks` is the one that matters for this crate: it is
+# where every unsafe block in the workspace lives, so a new one without a
+# `// SAFETY:` comment on the line directly above it fails the build.
+[lints.clippy]
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "deny"
+
 # The migration-repair utility is a binary target whose source sits in
 # examples/: integration tests run it through `CARGO_BIN_EXE_…`, and cargo
 # builds bin targets before it compiles the tests that reference them, so

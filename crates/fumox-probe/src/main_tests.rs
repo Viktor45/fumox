@@ -2416,6 +2416,63 @@ async fn the_meow_config_is_renamed_into_place_inside_its_directory() {
     );
 }
 
+/// The config write is filesystem work — create, write, fsync, rename and
+/// a second fsync on the directory — and it must not run on the runtime
+/// worker that polls [`prepare_engine_config`]: an inline `std::fs` write
+/// stalls every other task of that worker for its whole duration, and a
+/// refused reload repeats the write up to log2(n) times per batch
+/// ([`split_or_abort_reload`]). While the engine config is prepared,
+/// another task of the same single-threaded runtime has to keep running.
+#[tokio::test]
+async fn preparing_the_engine_config_does_not_stall_the_runtime() {
+    let (_pool_dir, pool) = temp_pool().await;
+    let (dir, config) = test_config_with_dir(3, "127.0.0.1:1");
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let rows = vec![row_from_entry(1, entry(Scheme::Vless, "uuid-1", &[]))];
+    let lane = TunnelLane::T2 {
+        fail_limit: 3,
+        min_secs: 900,
+        spread_secs: 0,
+    };
+
+    // A cooperative task that is always ready: it ticks whenever the
+    // runtime gets to poll something else
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let beat = tokio::spawn({
+        let ticks = ticks.clone();
+        async move {
+            loop {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    // Let the heartbeat task reach the scheduler before the measurement
+    tokio::task::yield_now().await;
+
+    let before = ticks.load(Ordering::Relaxed);
+    prepare_engine_config(&ctx, &rows, &std::collections::HashMap::new(), lane)
+        .await
+        .expect("the engine config is prepared");
+    let after = ticks.load(Ordering::Relaxed);
+    beat.abort();
+
+    assert!(
+        std::fs::read_to_string(dir.path().join("probe-test.yaml")).is_ok(),
+        "the config must still be written to its target"
+    );
+    assert!(
+        after > before,
+        "the config write must not run its filesystem calls on the runtime worker: \
+         no other task of the runtime got to run while it was in flight"
+    );
+}
+
 /// The generated config repeats the controller secret: meow-rs v0.30.0
 /// refuses a reload that adds, changes or removes the YAML secret, and the
 /// refusal aborts the whole T2 batch ("changing the controller secret
@@ -2936,6 +2993,74 @@ async fn the_meow_backoff_survives_a_restart() {
         version_calls.load(std::sync::atomic::Ordering::SeqCst),
         0,
         "the restarted daemon must not contact meow-rs during the saved pause"
+    );
+}
+
+/// Concurrent `backoff_meow` callers must not lose an update. The doubling
+/// is a read-modify-write of one shared atomic, and a caller that loads the
+/// length, computes the next one and stores it back can be overtaken by
+/// another caller that read the same length in between: the outage then
+/// escalates one step instead of two. The callers really do overlap — the
+/// tail of a tunnel batch runs detached from the cycle future (see
+/// [`run_tunnel_reload`]), so it can still be classifying an engine outage
+/// while the next cycle's lanes arm the backoff again.
+///
+/// The callers are released together on a spin barrier so their doubling
+/// windows collide for real; a caller the scheduler parked falls through
+/// on the deadline instead of hanging the test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_meow_backoffs_do_not_lose_an_update() {
+    const CALLERS: usize = 4;
+    const ROUNDS: usize = 200;
+
+    let (_dir, pool) = temp_pool().await;
+    let (_config_dir, mut config) = test_config_with_dir(3, "127.0.0.1:1");
+    // No cap: every caller's doubling has to show in the final length
+    config.meow.backoff_initial_secs = 1;
+    config.meow.backoff_max_secs = u64::MAX;
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let mut lost: Vec<(usize, i64)> = Vec::new();
+    for round in 0..ROUNDS {
+        ctx.meow_backoff_secs.store(1, Ordering::Relaxed);
+        let ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut callers = Vec::with_capacity(CALLERS);
+        for _ in 0..CALLERS {
+            let ctx = ctx.clone();
+            let ready = ready.clone();
+            let go = go.clone();
+            callers.push(tokio::spawn(async move {
+                ready.fetch_add(1, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !go.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+                ctx.backoff_meow().await;
+            }));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ready.load(Ordering::SeqCst) < CALLERS && std::time::Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+        go.store(true, Ordering::SeqCst);
+        for caller in callers {
+            caller.await.expect("backoff caller");
+        }
+        let length = ctx.meow_backoff_secs.load(Ordering::Relaxed);
+        if length != 1 << CALLERS {
+            lost.push((round, length));
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "every concurrent backoff_meow must be counted: {} of {ROUNDS} rounds ended at a length \
+         that is not {CALLERS} doublings of the initial one (round, length): {lost:?}",
+        lost.len(),
     );
 }
 

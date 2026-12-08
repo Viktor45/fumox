@@ -66,7 +66,7 @@
 "dash.fetches_24h" = "Fetches in 24h (ok / total)"
 "dash.full_journal" = "Full journal"
 "dash.last_fetch" = "Last fetch"
-"dash.load_failed" = "this block could not be loaded; the reason is in the server log. Reload the page, or see the fetch journal:"
+"dash.load_failed" = "this block could not be loaded ({reason}). Reload the page, or see the fetch journal:"
 "dash.last_sweep" = "last sweep: {secs} s ago"
 "dash.no_errors" = "no errors"
 "dash.no_fetches" = "No fetches yet."

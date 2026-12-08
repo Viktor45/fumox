@@ -1581,6 +1581,116 @@ mod tests {
         crate::admin::i18n::Locales::load(std::path::Path::new("/nonexistent")).default_lang()
     }
 
+    /// A rendered page without a single tag: every attribute value (the
+    /// `title` tooltips included) is gone, so what is left is what the
+    /// operator reads without hovering.
+    fn visible_text(html: &str) -> String {
+        let mut text = String::new();
+        let mut rest = html;
+        while let Some(start) = rest.find('<') {
+            text.push_str(&rest[..start]);
+            rest = &rest[start..];
+            // Skip the tag, honouring quoted attribute values so a `>`
+            // inside one does not end it early.
+            let mut quote: Option<char> = None;
+            let mut end = rest.len();
+            for (index, ch) in rest.char_indices() {
+                match quote {
+                    Some(open) if ch == open => quote = None,
+                    Some(_) => {}
+                    None if ch == '"' || ch == '\'' => quote = Some(ch),
+                    None if ch == '>' => {
+                        end = index + 1;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            rest = &rest[end..];
+        }
+        text.push_str(rest);
+        text
+    }
+
+    /// The Egress and Speed column hints are not hover-only: a touch
+    /// device cannot open a `title` tooltip, so the panel that holds the
+    /// table has to render both facts as visible text as well. The
+    /// filter form's own "Speed measurement" label sits outside that
+    /// panel and does not count.
+    #[test]
+    fn the_egress_and_speed_hints_are_visible_text_beside_the_table() {
+        let lang = test_lang();
+        let template = ProxiesListTemplate {
+            lang: lang.clone(),
+            langs: Vec::new(),
+            theme: theme::from_headers(&HeaderMap::new()),
+            active: "proxies",
+            csrf: String::new(),
+            rows: vec![ProxyListRow {
+                id: 1,
+                scheme: "vless".into(),
+                name: "node".into(),
+                host: "example.com".into(),
+                port: 443,
+                status: "alive".into(),
+                latency_ms: Some(10),
+                geo_country: Some("DE".into()),
+                speed_mbps: Some(48.0),
+                egress_country: Some("NL".into()),
+                cf_colo: Some("AMS".into()),
+                updated_at: 0,
+                t1_checked: true,
+                t2_checked: false,
+                detached: false,
+            }],
+            total: 1,
+            removed_count: 0,
+            detached_count: 0,
+            page: 1,
+            pages: 1,
+            per_page: PAGE_SIZE,
+            page_sizes: page_size_options(PAGE_SIZE),
+            pager: Vec::new(),
+            nav_prev: None,
+            nav_next: None,
+            f_statuses: Vec::new(),
+            f_scheme: String::new(),
+            f_country: String::new(),
+            f_source: String::new(),
+            f_q: String::new(),
+            f_sort: "updated".into(),
+            f_coverage: String::new(),
+            f_speed: String::new(),
+            f_egress: String::new(),
+            view_query: String::new(),
+            all_statuses: Vec::new(),
+            all_schemes: Vec::new(),
+            countries: Vec::new(),
+            egress_countries: Vec::new(),
+            sources: Vec::new(),
+        };
+        let html = template.render().expect("the proxy list renders");
+
+        let table = html
+            .find("<table class=\"data\">")
+            .expect("a list with rows renders its table");
+        let panel = html[..table]
+            .rfind("<div class=\"panel\">")
+            .expect("the table sits in a panel");
+        let visible = visible_text(&html[panel..]);
+        let keys = ["px.egress_hint", "px.speed_filter_label"];
+        let hover_only: Vec<&str> = keys
+            .iter()
+            .copied()
+            .filter(|key| !visible.contains(lang.t(key)))
+            .collect();
+        assert!(
+            hover_only.is_empty(),
+            "hover-only hints: the panel with the table must show {hover_only:?} as visible text, \
+             not just inside a title tooltip"
+        );
+    }
+
     /// The AS-number normalizer behind the cleanup/revival forms: both
     /// spellings (bare digits and `AS`-prefixed, any case, padded) land
     /// on the canonical `AS{n}` text, and anything else is refused.

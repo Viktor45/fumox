@@ -291,7 +291,10 @@ fn put_transport(
         None => return,
     };
     match network.as_str() {
-        "" | "tcp" => {
+        // `raw` is Xray's spelling of plain tcp; meow-rs knows `tcp` alone
+        // and drops a proxy carrying anything else, which made every such
+        // row unreachable for the tunnel check
+        "" | "tcp" | "raw" => {
             // Plain-HTTP header obfuscation: `type=tcp&headerType=http` in
             // URIs, `net: tcp, type: http` in vmess JSON
             if param_value_is(entry, "headerType", "http")
@@ -730,6 +733,27 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn raw_network_is_xrays_tcp_and_maps_like_it() {
+        // Xray renamed `tcp` to `raw`; meow-rs knows `tcp` alone, so the
+        // spelling has to land on the plain-tcp arm instead of being passed
+        // through as an unknown network
+        let line =
+            "vless://uuid-1@h.example.com:443?security=reality&pbk=key&sid=01ab&type=raw#Name";
+        let e = parse(line);
+        let v = entry_to_clash(&e).unwrap();
+        assert_eq!(v.field("network"), None);
+
+        let header = "vless://uuid-1@h.example.com:80?type=raw&headerType=http&path=%2Fhp#Name";
+        let v = entry_to_clash(&parse(header)).unwrap();
+        assert_eq!(v.str_field("network"), Some("http"));
+
+        let json = r#"{"v":"2","ps":"n","add":"h.example.com","port":"443","id":"uuid-2","aid":"0","net":"raw","tls":""}"#;
+        let line = format!("vmess://{}", b64(json.as_bytes()));
+        let v = entry_to_clash(&parse(&line)).unwrap();
+        assert_eq!(v.field("network"), None);
     }
 
     #[test]

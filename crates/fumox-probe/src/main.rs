@@ -1908,9 +1908,10 @@ async fn stamp_reload_success(ctx: &Context) {
 
 /// Spawn one tunnel check task per row that made it into the generated
 /// config. A row the config preparation skipped (its entry could not be
-/// serialized) must get the real reason journaled: routing it through the
-/// engine would produce a misleading "proxy not found" failure. Returns
-/// the tasks, the skip count and the skipped ids.
+/// serialized, or carries a network the engine does not register) must get
+/// the real reason journaled: routing it through the engine would produce
+/// a misleading "proxy not found" failure. Returns the tasks, the skip
+/// count and the skipped ids.
 async fn spawn_tunnel_checks(
     ctx: &Arc<Context>,
     cycle: Arc<Cycle>,
@@ -1925,7 +1926,7 @@ async fn spawn_tunnel_checks(
     let mut skipped_ids: Vec<i64> = Vec::new();
     for row in batch {
         if !included.contains(&row.id) {
-            let reason = "proxy entry cannot be serialized for the T2 engine config";
+            let reason = "proxy entry cannot be expressed for the T2 engine config";
             charge_tunnel_record(ctx, row.id, row.ladder_step, reason, lane).await;
             skipped += 1;
             skipped_ids.push(row.id);
@@ -2153,6 +2154,15 @@ async fn perform_tunnel_check(
             engine_faults.fetch_add(1, Ordering::Relaxed);
             guard.record_unavailable();
             verdicts.record_unavailable(id, error);
+            TunnelTask::Ran
+        }
+        DelayOutcome::Refused(error) => {
+            // The engine is healthy and simply has no such proxy: the row
+            // is unverified like an engine fault, but it must not escalate
+            // to the batch abort or arm the backoff, or one unexpressible
+            // row would void the verdicts of every row behind it
+            let reason = format!("meow-rs refused the proxy: {}", sanitize_reason(&error));
+            journal_engine_fault(ctx, id, &reason).await;
             TunnelTask::Ran
         }
     }

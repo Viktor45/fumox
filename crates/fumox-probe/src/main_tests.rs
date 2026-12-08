@@ -668,6 +668,64 @@ async fn a_run_of_blips_escalates_to_an_engine_fault() {
     }
 }
 
+/// A 404 means the engine has no such proxy: the row is unverified, but
+/// the engine itself is healthy, so no row of the batch is aborted and
+/// the backoff stays off. (Four rows, concurrency 1: the abort threshold
+/// would have been crossed twice over under the old escalation.)
+#[tokio::test]
+async fn a_refused_proxy_name_never_aborts_the_batch() {
+    let (_dir, pool) = temp_pool().await;
+
+    let meow_addr = spawn_mock_meow(|| async {
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"message":"resource not found"})),
+        )
+    })
+    .await;
+
+    let mut ids = Vec::new();
+    for (scheme, credential) in [
+        ("vless", "uuid"),
+        ("trojan", "pw"),
+        ("vmess", "uuid"),
+        ("ss", "aes-256-gcm:pw"),
+    ] {
+        ids.push(seed_proxy_credential(&pool, scheme, "127.0.0.1", 443, "ready", credential).await);
+    }
+    let (_dir, mut config) = test_config_with_dir(3, &meow_addr);
+    config.probe.allow_private_targets = true;
+    config.probe.concurrency = 1;
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let cycle = test_cycle(&ctx.config);
+    let outcome = probe_t2_batch(ctx.clone(), &[], cycle).await.unwrap();
+    assert_eq!(outcome.checked, 4, "every row reached the engine");
+    assert_eq!(
+        outcome.aborted, 0,
+        "a refused name must not abort the rows behind it"
+    );
+    assert_eq!(
+        ctx.meow_retry_at.load(Ordering::Relaxed),
+        0,
+        "a healthy engine must not be backed off over an unknown proxy name"
+    );
+
+    for id in ids {
+        let error = last_probe_error(&pool, id, Some("t2_unverified")).await;
+        assert!(
+            error.contains("meow-rs refused the proxy"),
+            "id {id}: {error}"
+        );
+        let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(row.fail_count, 0, "id {id}");
+    }
+}
+
 /// The retry absorbs a single transient 5xx per proxy: the first delay
 /// request 5xxes, the second succeeds, the task reports `Ok` and never
 /// touches the abort counter.

@@ -1958,6 +1958,47 @@ are stamped when the batch is published.
   settles before the classification, whose engine liveness ping can take
   seconds. Guarded by
   `an_aborted_cycle_still_charges_the_tunnel_failures`.
+- Xray's `raw` transport is plain tcp, and meow-rs has no such network.
+  The Clash mapping passed an unknown spelling through verbatim, so a
+  `type=raw` row reached the engine as `network: raw`; the kernel
+  accepted the reload but never registered the proxy, and the delay
+  endpoint answered `404 Not Found` for a name that did not exist. That
+  404 read as an engine fault, three of them tripped the batch abort, and
+  every row behind them was journaled `aborted: meow-rs became
+  unavailable mid-batch` without a verdict: `ready` rows were demoted to
+  `alive`, their fail budgets stayed untouched, the T2 lane produced
+  almost nothing, and a healthy engine kept backing off. The spelling
+  maps onto the plain-tcp arm now. Guarded by
+  `raw_network_is_xrays_tcp_and_maps_like_it`.
+- An unknown proxy name no longer counts as an engine outage. The delay
+  endpoint's `404` is an outcome of its own now: the row is journaled
+  unverified and stamped as before, but it never feeds the batch abort,
+  never arms the meow backoff and is never retried, so one entry the
+  engine cannot register can no longer void the verdicts of every row
+  behind it in the batch. Guarded by
+  `an_unknown_proxy_name_is_refused_and_never_retried` and
+  `a_refused_proxy_name_never_aborts_the_batch`.
+- A row whose `network` meow-rs does not register is kept out of the T2
+  batch config instead of being asked for and refused: the core mapping
+  passes unknown spellings through for a capable client, and the probe
+  now asks the engine's own list. Such a row takes the skip path an
+  unserializable entry already took — the real reason is journaled, the
+  regular lane charges it, the quarantine lane settles it on the ladder.
+  **Upgrade:** a row the engine cannot express is charged now, where it
+  used to sit unverified forever. Guarded by
+  `a_network_the_engine_does_not_know_is_skipped`.
+- The write-ahead log never shrank and the freed pages never went back.
+  A passive checkpoint folds the frames into the database but leaves the
+  log file at its high-water mark, and nothing vacuumed, so one burst of
+  journal writes left a `-wal` larger than the database itself, half of
+  whose pages were free. Connections now set `journal_size_limit`
+  (64 MiB) and incremental auto-vacuum, and the server's retention sweep
+  ends with a truncating checkpoint plus `incremental_vacuum`.
+  **Upgrade:** an existing database keeps its layout until one `VACUUM`
+  converts it: stop both daemons, then run
+  `PRAGMA auto_vacuum=INCREMENTAL; VACUUM;` followed by
+  `PRAGMA wal_checkpoint(TRUNCATE);` against it. Guarded by
+  `compact_storage_returns_the_freed_pages`.
 
 ### Security
 

@@ -10,12 +10,20 @@ use std::time::Duration;
 
 use sqlx::SqlitePool;
 use sqlx::migrate::{MigrateError, Migration, Migrator};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::sqlite::{
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
 
 use crate::config::{DatabaseConfig, SynchronousMode};
 
 /// Type alias used across repository code.
 pub type DbPool = SqlitePool;
+
+/// The size the WAL is truncated back to once a checkpoint has reset it.
+/// Without a limit the log keeps the high-water mark of its largest burst
+/// forever (a 112 MB sidecar next to a 109 MB database, most of it frames
+/// of an earlier generation).
+const JOURNAL_SIZE_LIMIT_BYTES: u32 = 64 * 1024 * 1024;
 
 /// Which writes a pool's connections may perform.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,6 +144,15 @@ async fn connect_pool_with(cfg: &DatabaseConfig, scope: WriteScope) -> crate::Re
         .filename(&cfg.path)
         .create_if_missing(create_if_missing)
         .journal_mode(SqliteJournalMode::Wal)
+        // A passive checkpoint folds the frames into the database but
+        // leaves the log file at its high-water mark; the limit makes
+        // SQLite truncate it once a checkpoint has reset it
+        .pragma("journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES.to_string())
+        // Freed pages stay in the file until something gives them back;
+        // incremental vacuum hands them to the OS on demand (see
+        // [`compact_storage`]). An existing database needs one `VACUUM`
+        // before the setting takes effect
+        .auto_vacuum(SqliteAutoVacuum::Incremental)
         // NORMAL is the recommended synchronous mode for WAL: survives a
         // process crash without the per-commit fsync cost of FULL
         .synchronous(match cfg.synchronous {
@@ -751,6 +768,31 @@ async fn re_stamp_checksums(
     Ok(())
 }
 
+/// Give the storage back to the OS after a pass that deleted rows: fold the
+/// WAL into the database and truncate the log file, then hand the freed
+/// pages over. `journal_size_limit` alone cannot shrink a log a reader
+/// keeps from resetting, and the freelist only shrinks when something asks.
+///
+/// Both statements are best-effort by nature — a concurrent reader makes
+/// the TRUNCATE checkpoint report busy, and `incremental_vacuum` is a no-op
+/// on a database that has not been converted to incremental auto-vacuum yet
+/// — so a busy result is logged, not returned as an error.
+pub async fn compact_storage(pool: &SqlitePool) -> crate::Result<()> {
+    // `wal_checkpoint` reports busy as a *row* (`busy, log, checkpointed`),
+    // not as an error, so the row has to be read
+    let row = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(pool)
+        .await?;
+    let busy: i64 = sqlx::Row::try_get(&row, 0).unwrap_or_default();
+    if busy != 0 {
+        tracing::debug!("wal_checkpoint(TRUNCATE) was busy, the log keeps its size this pass");
+    }
+    sqlx::query("PRAGMA incremental_vacuum")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Forces the WAL log through so a second `migrate()` from the same process
 /// sees the values [`repair_migration_checksums`] re-stamped without a
 /// checkpoint race. Best-effort: a concurrent reader can make the PASS
@@ -969,6 +1011,50 @@ mod connect_pool_tests {
             busy_timeout, 1234,
             "busy_timeout must be the configured database.busy_timeout_ms"
         );
+    }
+
+    /// The pass that hands storage back: pages freed by a delete are in the
+    /// freelist afterwards, and `compact_storage` returns them to the OS.
+    #[tokio::test]
+    async fn compact_storage_returns_the_freed_pages() {
+        #[cfg(unix)]
+        let _serial = chmod_test_mutex().lock().await;
+        let (_dir, path) = fresh_db_path("db-compact");
+        let cfg = DatabaseConfig {
+            path: path.clone(),
+            busy_timeout_ms: 1000,
+            max_connections: 1,
+            synchronous: crate::config::SynchronousMode::Normal,
+            allow_checksum_repair: false,
+        };
+        let pool = connect_pool(&cfg).await.unwrap();
+        sqlx::query("CREATE TABLE bulky (id INTEGER PRIMARY KEY, value TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            sqlx::query("INSERT INTO bulky (value) VALUES (zeroblob(4000))")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM bulky")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let freed: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(freed > 0, "the delete must have freed pages");
+
+        compact_storage(&pool).await.unwrap();
+
+        let freed: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(freed, 0, "the compaction must hand the freed pages back");
     }
 
     /// The database file is the shared source of truth: two pools opened

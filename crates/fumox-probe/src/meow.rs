@@ -68,11 +68,16 @@ pub enum DelayOutcome {
     /// engine-down abort.
     ProxyFailed(String),
     /// meow-rs did not judge the proxy: unreachable, a status that is not
-    /// a probe verdict, or a body the probe cannot read. A request the
-    /// engine *refused* (an unknown proxy name, a wrong token) lands here
-    /// too: no tunnel test ran, so there is no verdict to charge anybody
-    /// with.
+    /// a probe verdict, or a body the probe cannot read. A wrong token
+    /// lands here too: no tunnel test ran, so there is no verdict to
+    /// charge anybody with, and the fault is the engine's.
     ServiceUnavailable(String),
+    /// meow-rs is healthy and does not know this proxy: the delay
+    /// endpoint answers 404 for a name that never made it into the
+    /// running config. Nothing ran, so there is no verdict — and because
+    /// the engine itself is fine, this must never escalate to a batch
+    /// abort or arm the backoff on behalf of the rows beside it.
+    Refused(String),
 }
 
 /// How far the controller can be reached from.
@@ -593,6 +598,9 @@ impl MeowClient {
                 if is_tunnel_verdict(status.as_u16(), message) {
                     return DelayOutcome::ProxyFailed(format!("{status}: {message}"));
                 }
+                if status.as_u16() == 404 {
+                    return DelayOutcome::Refused(format!("{status}: {message}"));
+                }
                 return DelayOutcome::ServiceUnavailable(format!("bad delay payload: {text}"));
             }
         };
@@ -606,8 +614,9 @@ impl MeowClient {
 
         // The delay endpoint reports the tunnel outcome and nothing else:
         // 503 a transport failure, 504 a missed deadline, both a verdict
-        // about this proxy. Every other status is the engine refusing the
-        // request (unknown proxy, wrong token, rate limit)
+        // about this proxy. A 404 is the engine saying it has no such
+        // proxy; every other status (wrong token, rate limit) is a fault
+        // of the engine itself
         let message = body
             .get("message")
             .and_then(|v| v.as_str())
@@ -617,6 +626,8 @@ impl MeowClient {
             // The status stays in the text: 503, 504 and a tunnel 400
             // have to stay distinguishable in `probe_results.error`
             DelayOutcome::ProxyFailed(format!("{status}: {message}"))
+        } else if status.as_u16() == 404 {
+            DelayOutcome::Refused(format!("{status}: {message}"))
         } else {
             DelayOutcome::ServiceUnavailable(format!("{status}: {message}"))
         }
@@ -624,7 +635,8 @@ impl MeowClient {
 
     /// `check_delay`, retrying only `ServiceUnavailable`. A `ProxyFailed`
     /// tunnel fails the same way on a second ask, so it is returned on
-    /// first sight and a batch of dead proxies costs one request each.
+    /// first sight and a batch of dead proxies costs one request each; a
+    /// `Refused` name is just as deterministic and never retried either.
     pub async fn check_delay_with_retry(
         &self,
         name: &str,
@@ -638,6 +650,7 @@ impl MeowClient {
             match self.check_delay(name, test_url).await {
                 ok @ DelayOutcome::Ok(_) => return ok,
                 pf @ DelayOutcome::ProxyFailed(_) => return pf,
+                refused @ DelayOutcome::Refused(_) => return refused,
                 DelayOutcome::ServiceUnavailable(err) => {
                     last_error = err;
                     if attempt + 1 < attempts {
@@ -799,6 +812,54 @@ mod tests {
         assert_eq!(
             params.get("url").map(String::as_str),
             Some("http://cp.cloudflare.com"),
+        );
+    }
+
+    /// A 404 means the engine has no such proxy: the row was never
+    /// tunnel-tested, so it carries no verdict, and the engine itself is
+    /// healthy — which is why the retry must not spend a second request.
+    #[tokio::test]
+    async fn an_unknown_proxy_name_is_refused_and_never_retried() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = Router::new().route(
+            "/proxies/{name}/delay",
+            get(move |Path(_name): Path<String>| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({"message":"resource not found"})),
+                    )
+                }
+            }),
+        );
+        let addr = spawn_mock(app).await;
+        let config = fumox_core::config::MeowConfig {
+            api_addr: addr,
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let client = MeowClient::new(&config).unwrap();
+        match client
+            .check_delay_with_retry(
+                "fumox-1",
+                "http://cp.cloudflare.com",
+                3,
+                Duration::from_millis(1),
+            )
+            .await
+        {
+            DelayOutcome::Refused(message) => {
+                assert!(message.contains("resource not found"), "{message}")
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a refused name must not be retried"
         );
     }
 
@@ -1384,6 +1445,14 @@ mod tests {
                 }
                 DelayOutcome::ServiceUnavailable(text) => {
                     assert!(!verdict, "{status} {message} must be a verdict");
+                    assert!(
+                        text.starts_with(&status.to_string()),
+                        "{status} {message}: the status must stay readable, got {text}"
+                    );
+                }
+                DelayOutcome::Refused(text) => {
+                    // An unknown proxy name, and nothing else
+                    assert_eq!(status, 404, "{status} {message} must not be refused");
                     assert!(
                         text.starts_with(&status.to_string()),
                         "{status} {message}: the status must stay readable, got {text}"

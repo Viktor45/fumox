@@ -244,7 +244,27 @@ fn proxy_to_value(row: &BatchRow) -> Option<Value> {
     // dropping them keeps the shared mapping from rendering
     // `skip-cert-verify` into the T2 config
     entry.params.retain(|p| !is_insecure_param(p));
-    entry_to_clash_named(&entry, &proxy_name(row.id))
+    let value = entry_to_clash_named(&entry, &proxy_name(row.id))?;
+    engine_knows_network(&value).then_some(value)
+}
+
+/// Whether meow-rs registers a proxy carrying this `network`: it drops the
+/// ones it does not know, and the delay endpoint then answers 404 for a
+/// name that never existed. The core mapping passes unknown spellings
+/// through for a capable client, so the engine's own list has to be asked
+/// here. A proxy without a `network` key is plain tcp.
+fn engine_knows_network(value: &Value) -> bool {
+    match value
+        .as_mapping()
+        .and_then(|mapping| mapping.get("network"))
+        .and_then(Value::as_str)
+    {
+        None => true,
+        Some(network) => matches!(
+            network,
+            "tcp" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp"
+        ),
+    }
 }
 
 /// The parameter the shared mapping reads the TLS server name from, as
@@ -452,6 +472,26 @@ mod tests {
 
         assert_eq!(parsed["port"].as_u64(), Some(0));
         assert_eq!(parsed["socks-port"].as_u64(), Some(0));
+    }
+
+    /// A network meow-rs does not register (its delay endpoint answers 404
+    /// for such a name) keeps the row out of the batch config, while
+    /// `raw` — Xray's spelling of plain tcp — stays in without a network
+    /// key.
+    #[test]
+    fn a_network_the_engine_does_not_know_is_skipped() {
+        let rows = vec![
+            record(1, entry(Scheme::Vless, "uuid-1", &[("type", "kcp")])),
+            record(2, entry(Scheme::Vless, "uuid-2", &[("type", "raw")])),
+            record(3, entry(Scheme::Vless, "uuid-3", &[("type", "xhttp")])),
+        ];
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
+        assert_eq!(generated.included, vec![2, 3]);
+        let parsed: serde_norway::Value = serde_norway::from_str(&generated.yaml).unwrap();
+        let proxies = parsed["proxies"].as_sequence().unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert!(proxies[0].get("network").is_none(), "{}", generated.yaml);
+        assert_eq!(proxies[1]["network"].as_str(), Some("xhttp"));
     }
 
     /// The reload document repeats the controller secret: meow-rs v0.30.0

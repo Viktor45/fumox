@@ -465,6 +465,12 @@ async fn retention_sweep(pool: &DbPool, retention: &ServerRetention) {
     // overwriting it with a zeroed counter would read as "the daemon
     // rotated" in a deployment that has none
     stamp_server_retention(pool, now, outcome, proxies_deleted, purge_error).await;
+
+    // The purges above are what fill the log and the freelist, so the pass
+    // ends by handing the storage back
+    if let Err(error) = fumox_core::db::compact_storage(pool).await {
+        tracing::warn!(error = %error, "storage compaction after the retention sweep failed");
+    }
 }
 
 /// The TTL purge of the `removed` proxies: how many rows went, and the

@@ -1,7 +1,7 @@
 attrs==26.1.0
 certifi==2026.11.20
 charset-normalizer==3.5.3
-check-jsonschema==0.39.0
+check-jsonschema==0.40.0
 click==8.5.1
 git-cliff==2.14.2
 idna==3.20

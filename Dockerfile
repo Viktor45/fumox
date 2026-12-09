@@ -48,7 +48,7 @@ ARG CARGO_CHEF_VERSION=v0.1.78
 # The rust base is NOT an ARG: Dependabot's docker parser reads only literal
 # FROM lines, never ${...}; the pin lives in the chef stage's FROM below
 
-FROM rust:1.100-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS chef
+FROM rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS chef
 # Alpine base: the Rust toolchain in it is a native musl build, so the
 # binaries are statically linked and the runtime stage needs no C library.
 # gcc and musl-dev ship in the base, so sqlx's `sqlite` feature compiles the

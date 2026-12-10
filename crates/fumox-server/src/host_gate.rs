@@ -299,7 +299,9 @@ fn validate_canonical_host(host: &str, allowed_hosts: &HostAllowlist) -> Result<
 /// Only the header family the operator declared ([`TrustedHeader`]) is
 /// read: a client that reaches the panel directly can write these headers
 /// itself, and an undeclared family is text nobody vouched for. Empty when
-/// the declared family carries nothing usable.
+/// the declared family carries nothing usable: a value that canonicalizes
+/// to something that is not a well-formed authority component (a path, a
+/// query, a fragment — see [`host_grammar_ok`]) is not a host either.
 pub fn canonical_forwarded_host(headers: &HeaderMap, trusted_header: TrustedHeader) -> String {
     if trusted_header.honors_xff()
         && let Some(raw) = headers
@@ -309,6 +311,7 @@ pub fn canonical_forwarded_host(headers: &HeaderMap, trusted_header: TrustedHead
             .filter(|raw| !raw.is_empty())
         && let Ok(host) = canonicalize_host_str(raw)
         && !host.is_empty()
+        && host_grammar_ok(&host)
     {
         // A malformed forwarded host is simply not usable: the caller
         // falls through to the RFC 7239 element, and the `Host` header
@@ -324,6 +327,8 @@ pub fn canonical_forwarded_host(headers: &HeaderMap, trusted_header: TrustedHead
 }
 
 /// The `host=` element of an RFC 7239 `Forwarded` header, canonicalized.
+/// `None` when the header carries no `host=` parameter whose value is a
+/// well-formed authority component ([`host_grammar_ok`]).
 fn forwarded_host_element(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::FORWARDED)?.to_str().ok()?;
     for element in raw.split(',') {
@@ -340,6 +345,7 @@ fn forwarded_host_element(headers: &HeaderMap) -> Option<String> {
             }
             if let Ok(host) = canonicalize_host_str(value)
                 && !host.is_empty()
+                && host_grammar_ok(&host)
             {
                 return Some(host);
             }
@@ -880,5 +886,330 @@ mod tests {
     fn build_serve_link_host_rejects_when_not_in_allowlist() {
         let allowed = allowlist(&["vpn.example.com"]);
         assert!(build_serve_link_host(bind(), &host("evil.example"), &allowed).is_err());
+    }
+
+    fn forwarded(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::FORWARDED,
+            HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+        );
+        h
+    }
+
+    fn xff_host(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-host",
+            HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+        );
+        h
+    }
+
+    /// The RFC 7239 `host=` element, canonicalized the same way the `Host`
+    /// header is: lowercased, port-stripped, IPv6 brackets kept.
+    #[test]
+    fn forwarded_host_element_reads_the_host_pair() {
+        assert_eq!(
+            forwarded_host_element(&forwarded("host=vpn.example.com")),
+            Some("vpn.example.com".to_string())
+        );
+        // A port the element spells is dropped, an uppercase name and a
+        // trailing dot get the one canonical form
+        assert_eq!(
+            forwarded_host_element(&forwarded("host=VPN.EXAMPLE.COM:8081")),
+            Some("vpn.example.com".to_string())
+        );
+        assert_eq!(
+            forwarded_host_element(&forwarded("host=vpn.example.com.")),
+            Some("vpn.example.com".to_string())
+        );
+        assert_eq!(
+            forwarded_host_element(&forwarded("host=\"[::1]:8080\"")),
+            Some("[::1]".to_string())
+        );
+    }
+
+    /// RFC 7239 allows a quoted-string value; the quotes carry no meaning
+    /// for a host and must not survive into the canonical form.
+    #[test]
+    fn forwarded_host_element_reads_a_quoted_host() {
+        assert_eq!(
+            forwarded_host_element(&forwarded("host=\"a.example.com\"")),
+            Some("a.example.com".to_string())
+        );
+        assert_eq!(
+            forwarded_host_element(&forwarded("host=\"a.example.com:8443\"")),
+            Some("a.example.com".to_string())
+        );
+    }
+
+    /// Parameter names are case-insensitive and may carry whitespace around
+    /// the `=`; a proxy is free to spell `Host=`, `HOST=` or ` host =`.
+    #[test]
+    fn forwarded_host_element_key_is_case_insensitive() {
+        for raw in [
+            "Host=a.example.com",
+            "HOST=a.example.com",
+            " host = a.example.com",
+        ] {
+            assert_eq!(
+                forwarded_host_element(&forwarded(raw)),
+                Some("a.example.com".to_string()),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// A `Forwarded` header is a comma-separated list of elements, each a
+    /// semicolon-separated list of `key=value` pairs: the host may sit in
+    /// any pair of any element.
+    #[test]
+    fn forwarded_host_element_scans_every_element_and_pair() {
+        for raw in [
+            "for=192.0.2.60;proto=http;by=203.0.113.43, host=vpn.example.com",
+            "for=192.0.2.60;host=vpn.example.com;proto=http",
+            "host=vpn.example.com, for=192.0.2.60",
+            "for=192.0.2.60, for=198.51.100.17;host=vpn.example.com",
+        ] {
+            assert_eq!(
+                forwarded_host_element(&forwarded(raw)),
+                Some("vpn.example.com".to_string()),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// An element that names no host, a pair without `=`, a parameter that
+    /// is not `host`, and an empty value are all skipped; the scan keeps
+    /// going and a later usable pair still wins.
+    #[test]
+    fn forwarded_host_element_skips_unusable_pairs() {
+        // No `host` parameter at all
+        assert_eq!(
+            forwarded_host_element(&forwarded("for=192.0.2.60;proto=http")),
+            None
+        );
+        assert_eq!(forwarded_host_element(&forwarded("garbage")), None);
+        // An empty value carries no host
+        assert_eq!(forwarded_host_element(&forwarded("host=")), None);
+        assert_eq!(forwarded_host_element(&forwarded("host=\"\"")), None);
+        assert_eq!(forwarded_host_element(&forwarded("host=   ")), None);
+        // A value that can never be a host does not stop the scan
+        for bad in [
+            "host=vpn.example.com@evil.com",
+            "host=[not-an-ip]",
+            "host=[::1]junk",
+        ] {
+            assert_eq!(forwarded_host_element(&forwarded(bad)), None, "{bad:?}");
+        }
+        assert_eq!(
+            forwarded_host_element(&forwarded("host=, host=vpn.example.com")),
+            Some("vpn.example.com".to_string())
+        );
+        assert_eq!(
+            forwarded_host_element(&forwarded(
+                "host=vpn.example.com@evil.com;host=vpn.example.com"
+            )),
+            Some("vpn.example.com".to_string())
+        );
+    }
+
+    /// A header that is not there, and a header whose value is not readable
+    /// as text, both carry no host at all.
+    #[test]
+    fn forwarded_host_element_returns_none_without_a_readable_header() {
+        assert_eq!(forwarded_host_element(&HeaderMap::new()), None);
+        let mut h = HeaderMap::new();
+        h.insert(header::FORWARDED, HeaderValue::from_bytes(&[0xFF]).unwrap());
+        assert_eq!(forwarded_host_element(&h), None);
+        // A non-ASCII value is unreadable as a header value, so it never
+        // reaches the parser either
+        assert_eq!(
+            forwarded_host_element(&forwarded("host=évil.example.com")),
+            None
+        );
+    }
+
+    /// A forwarded host that is not a well-formed authority component (a
+    /// path, a query, a fragment, a percent escape, a space, a backslash, a
+    /// dotted quad that is not an address) is not a host: it must never
+    /// canonicalize into the value the allowlist is compared against, the
+    /// same rule the serve link already applies ([`host_grammar_ok`]).
+    #[test]
+    fn forwarded_host_element_rejects_a_host_with_a_path_or_fragment() {
+        for bad in [
+            "host=evil.com/#",
+            "host=evil.com/",
+            "host=evil.com?x=1",
+            "host=evil.com#fragment",
+            "host=evil.com%2f",
+            "host=evil.com name",
+            "host=evil\\com",
+            "host=999.1.1.1",
+            "host=\"evil.com/#\"",
+        ] {
+            assert_eq!(forwarded_host_element(&forwarded(bad)), None, "{bad:?}");
+        }
+        // A well-formed host still parses
+        assert_eq!(
+            forwarded_host_element(&forwarded("host=vpn.example.com")),
+            Some("vpn.example.com".to_string())
+        );
+    }
+
+    /// Only the header family the operator declared is read: a client that
+    /// reaches the panel directly can write both headers itself.
+    #[test]
+    fn canonical_forwarded_host_honors_only_the_declared_family() {
+        let both = {
+            let mut h = forwarded("host=forwarded.example.com");
+            h.insert(
+                "x-forwarded-host",
+                HeaderValue::from_static("xff.example.com"),
+            );
+            h
+        };
+        assert_eq!(
+            canonical_forwarded_host(&both, TrustedHeader::None),
+            String::new()
+        );
+        assert_eq!(
+            canonical_forwarded_host(&both, TrustedHeader::Xff),
+            "xff.example.com"
+        );
+        assert_eq!(
+            canonical_forwarded_host(&both, TrustedHeader::Forwarded),
+            "forwarded.example.com"
+        );
+        // With both families trusted the X-Forwarded-Host wins
+        assert_eq!(
+            canonical_forwarded_host(&both, TrustedHeader::Both),
+            "xff.example.com"
+        );
+        // A header of an undeclared family is text nobody vouched for
+        assert_eq!(
+            canonical_forwarded_host(&forwarded("host=forwarded.example.com"), TrustedHeader::Xff),
+            String::new()
+        );
+        assert_eq!(
+            canonical_forwarded_host(&xff_host("xff.example.com"), TrustedHeader::Forwarded),
+            String::new()
+        );
+        assert_eq!(
+            canonical_forwarded_host(&HeaderMap::new(), TrustedHeader::Both),
+            String::new()
+        );
+    }
+
+    /// An unusable `X-Forwarded-Host` (absent, blank, unreadable, never a
+    /// host) falls through to the RFC 7239 element instead of ending the
+    /// search.
+    #[test]
+    fn canonical_forwarded_host_falls_through_to_the_forwarded_element() {
+        for bad in [
+            "evil.com/#",
+            "vpn.example.com@evil.com",
+            ":8080",
+            "   ",
+            "[not-an-ip]",
+        ] {
+            let mut h = forwarded("host=forwarded.example.com");
+            h.insert(
+                "x-forwarded-host",
+                HeaderValue::from_bytes(bad.as_bytes()).unwrap(),
+            );
+            assert_eq!(
+                canonical_forwarded_host(&h, TrustedHeader::Both),
+                "forwarded.example.com",
+                "{bad:?}"
+            );
+            // ...and the same value under the XFF-only declaration is
+            // simply no host at all
+            assert_eq!(
+                canonical_forwarded_host(&h, TrustedHeader::Xff),
+                String::new(),
+                "{bad:?}"
+            );
+        }
+        // An unreadable X-Forwarded-Host value falls through too
+        let mut h = forwarded("host=forwarded.example.com");
+        h.insert(
+            "x-forwarded-host",
+            HeaderValue::from_bytes(&[0xFF]).unwrap(),
+        );
+        assert_eq!(
+            canonical_forwarded_host(&h, TrustedHeader::Both),
+            "forwarded.example.com"
+        );
+        // Neither family carries anything usable
+        assert_eq!(
+            canonical_forwarded_host(&forwarded("host=evil.com/#"), TrustedHeader::Both),
+            String::new()
+        );
+        assert_eq!(
+            canonical_forwarded_host(&xff_host("evil.com/#"), TrustedHeader::Both),
+            String::new()
+        );
+    }
+
+    /// The forwarded host decides whether a request through a trusted proxy
+    /// passes the allowlist, so it is judged the same way the `Host` header
+    /// is.
+    #[test]
+    fn validate_forwarded_host_gates_on_the_allowlist() {
+        let allowed = allowlist(&["vpn.example.com"]);
+        assert!(
+            validate_forwarded_host(
+                &forwarded("host=vpn.example.com"),
+                &allowed,
+                TrustedHeader::Forwarded
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_forwarded_host(&xff_host("vpn.example.com"), &allowed, TrustedHeader::Xff)
+                .is_ok()
+        );
+        // An undeclared family is not honored, whatever it says
+        assert!(
+            validate_forwarded_host(
+                &forwarded("host=vpn.example.com"),
+                &allowed,
+                TrustedHeader::None
+            )
+            .is_err()
+        );
+        // A host that is not on the list is refused by name
+        let err = validate_forwarded_host(
+            &forwarded("host=evil.example"),
+            &allowed,
+            TrustedHeader::Forwarded,
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, RejectionReason::NotAllowed);
+        assert_eq!(err.host, "evil.example");
+        // No forwarded host at all is a missing host, not a malformed one
+        let err =
+            validate_forwarded_host(&HeaderMap::new(), &allowed, TrustedHeader::Both).unwrap_err();
+        assert_eq!(err.reason, RejectionReason::Missing);
+        // A forwarded host that is not an authority never reaches the
+        // allowlist comparison
+        let err = validate_forwarded_host(
+            &forwarded("host=evil.com/#"),
+            &allowed,
+            TrustedHeader::Forwarded,
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, RejectionReason::Missing);
+        // An empty allowlist disables the gate
+        assert!(
+            validate_forwarded_host(
+                &HeaderMap::new(),
+                &HostAllowlist::default(),
+                TrustedHeader::Both
+            )
+            .is_ok()
+        );
     }
 }

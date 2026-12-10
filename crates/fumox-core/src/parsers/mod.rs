@@ -649,112 +649,183 @@ pub(crate) fn with_canonical_cache(mut entry: ProxyEntry) -> ProxyEntry {
 fn translate_uri_param(scheme: Scheme, param: &Param, out: &mut Vec<Param>) {
     let key = param.key.to_ascii_lowercase();
     let value = param.value.trim();
-    match key.as_str() {
-        "servername" => push(out, "sni", value),
-        "network" => push(
-            out,
-            if scheme == Scheme::Vmess {
-                "net"
-            } else {
-                "type"
-            },
-            value,
-        ),
-        "ws-path" => push(out, "path", value),
-        "client-fingerprint" => push(out, "fp", value),
-        "grpc-service-name" => push(out, "servicename", value),
-        "fingerprint" => push(out, "pinsha256", value),
-        // vmess JSON spells the cipher `scy` and the alter id `aid`
-        "cipher" if scheme == Scheme::Vmess => push(out, "scy", value),
-        "alterid" if scheme == Scheme::Vmess => push(out, "aid", value),
-        "alpn" => push(out, "alpn", &joined_alpn(value)),
-        // Clash's `tls` boolean onto the URI spellings: `security=tls` for
-        // the URI-family schemes, the `tls: "tls"` string for vmess JSON
-        // (also what the sing-box parser stores, hence the literal check). A
-        // falsy toggle means plaintext, i.e. nothing
-        "tls" => match scheme {
-            Scheme::Vless | Scheme::Trojan => {
-                if crate::models::is_truthy_toggle(value) || value.eq_ignore_ascii_case("tls") {
-                    push(out, "security", "tls");
-                }
-            }
-            Scheme::Vmess => {
-                if crate::models::is_truthy_toggle(value) || value.eq_ignore_ascii_case("tls") {
-                    push(out, "tls", "tls");
-                }
-            }
-            _ => out.push(param.clone()),
-        },
-        // The one Clash-only toggle spelling: mihomo writes
-        // `skip-cert-verify`, the URI family reads `allowInsecure` (vless,
-        // trojan, vmess JSON) or `insecure` (hysteria2, anytls). A falsy
-        // toggle means verification on, i.e. nothing to emit; the
-        // `insecure`/`allowInsecure` spellings themselves pass through
-        // untouched wherever the source already used them
-        "skip-cert-verify" => {
-            if crate::models::is_truthy_toggle(value) {
-                match scheme {
-                    Scheme::Vless | Scheme::Trojan | Scheme::Vmess => {
-                        push(out, "allowInsecure", "1")
-                    }
-                    Scheme::Hysteria2 | Scheme::AnyTls => push(out, "insecure", "1"),
-                    _ => {}
-                }
-            }
-        }
-        "ws-opts" => flatten_ws_opts(value, out),
-        "ws-headers" => {
-            if let Some(map) = yaml_mapping(value) {
-                push_opt(out, "host", block_string(&map, "host"));
-            }
-        }
-        "reality-opts" => {
-            if let Some(map) = yaml_mapping(value) {
-                push_opt(
-                    out,
-                    "pbk",
-                    block_string(&map, "public-key").or_else(|| block_string(&map, "public_key")),
-                );
-                push_opt(
-                    out,
-                    "sid",
-                    block_string(&map, "short-id").or_else(|| block_string(&map, "short_id")),
-                );
-            }
-        }
-        "grpc-opts" => {
-            if let Some(map) = yaml_mapping(value) {
-                push_opt(
-                    out,
-                    "servicename",
-                    block_string(&map, "grpc-service-name")
-                        .or_else(|| block_string(&map, "serviceName")),
-                );
+    // Each helper answers "did this key belong to me?" so the dispatcher stays
+    // a flat chain: a matched key stops here even when it emits nothing (a
+    // falsy toggle, an unparseable block), an unmatched one falls through to
+    // the verbatim pass-through below
+    if rename_common(&key, value, out) || rename_by_scheme(scheme, &key, value, out) {
+        return;
+    }
+    if translate_tls(scheme, &key, value, param, out) {
+        return;
+    }
+    if translate_skip_cert_verify(scheme, &key, value, out) {
+        return;
+    }
+    if flatten_block(&key, value, out) {
+        return;
+    }
+    out.push(param.clone());
+}
+
+/// Plain table renames, identical on every scheme.
+const COMMON_RENAMES: &[(&str, &str)] = &[
+    ("servername", "sni"),
+    ("ws-path", "path"),
+    ("client-fingerprint", "fp"),
+    ("grpc-service-name", "servicename"),
+    ("fingerprint", "pinsha256"),
+];
+
+/// The table above, plus `alpn` whose list form needs the join rewrite.
+fn rename_common(key: &str, value: &str, out: &mut Vec<Param>) -> bool {
+    if key == "alpn" {
+        push(out, "alpn", &joined_alpn(value));
+        return true;
+    }
+    let Some((_, target)) = COMMON_RENAMES.iter().find(|(k, _)| *k == key) else {
+        return false;
+    };
+    push(out, target, value);
+    true
+}
+
+/// Renames whose target depends on the scheme (and whose key only exists for
+/// vmess JSON, where the cipher is `scy` and the alter id `aid`).
+fn rename_by_scheme(scheme: Scheme, key: &str, value: &str, out: &mut Vec<Param>) -> bool {
+    match (key, scheme) {
+        ("network", Scheme::Vmess) => push(out, "net", value),
+        ("network", _) => push(out, "type", value),
+        ("cipher", Scheme::Vmess) => push(out, "scy", value),
+        ("alterid", Scheme::Vmess) => push(out, "aid", value),
+        _ => return false,
+    }
+    true
+}
+
+/// Clash's `tls` boolean onto the URI spellings: `security=tls` for the
+/// URI-family schemes, the `tls: "tls"` string for vmess JSON (also what the
+/// sing-box parser stores, hence the literal check). A falsy toggle means
+/// plaintext, i.e. nothing.
+fn translate_tls(
+    scheme: Scheme,
+    key: &str,
+    value: &str,
+    param: &Param,
+    out: &mut Vec<Param>,
+) -> bool {
+    if key != "tls" {
+        return false;
+    }
+    let on = crate::models::is_truthy_toggle(value) || value.eq_ignore_ascii_case("tls");
+    match scheme {
+        Scheme::Vless | Scheme::Trojan => {
+            if on {
+                push(out, "security", "tls");
             }
         }
-        "h2-opts" => {
-            if let Some(map) = yaml_mapping(value) {
-                push_opt(out, "host", block_string(&map, "host"));
-                push_opt(out, "path", block_string(&map, "path"));
-            }
-        }
-        "http-opts" => {
-            if let Some(map) = yaml_mapping(value) {
-                push_opt(out, "path", block_string(&map, "path"));
-                if let Some(headers) = block_value(&map, "headers").and_then(|v| v.as_mapping()) {
-                    push_opt(out, "host", block_string(headers, "host"));
-                }
-            }
-        }
-        // Snell spells its obfuscation as a nested block; the URI form is
-        // the flat `obfs` / `obfs-host` pair
-        "obfs-opts" => {
-            if let Some(map) = yaml_mapping(value) {
-                push_opt(out, "obfs", block_string(&map, "mode"));
-                push_opt(out, "obfs-host", block_string(&map, "host"));
+        Scheme::Vmess => {
+            if on {
+                push(out, "tls", "tls");
             }
         }
         _ => out.push(param.clone()),
+    }
+    true
+}
+
+/// The one Clash-only toggle spelling: mihomo writes `skip-cert-verify`, the
+/// URI family reads `allowInsecure` (vless, trojan, vmess JSON) or `insecure`
+/// (hysteria2, anytls). A falsy toggle means verification on, i.e. nothing to
+/// emit; the `insecure`/`allowInsecure` spellings themselves pass through
+/// untouched wherever the source already used them.
+fn translate_skip_cert_verify(
+    scheme: Scheme,
+    key: &str,
+    value: &str,
+    out: &mut Vec<Param>,
+) -> bool {
+    if key != "skip-cert-verify" {
+        return false;
+    }
+    if crate::models::is_truthy_toggle(value) {
+        match scheme {
+            Scheme::Vless | Scheme::Trojan | Scheme::Vmess => push(out, "allowInsecure", "1"),
+            Scheme::Hysteria2 | Scheme::AnyTls => push(out, "insecure", "1"),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Structured YAML blocks flattened onto the URI scalar pairs.
+fn flatten_block(key: &str, value: &str, out: &mut Vec<Param>) -> bool {
+    match key {
+        "ws-opts" => flatten_ws_opts(value, out),
+        "ws-headers" => flatten_host_header(value, out),
+        "reality-opts" => flatten_reality_opts(value, out),
+        "grpc-opts" => flatten_grpc_opts(value, out),
+        "h2-opts" => flatten_h2_opts(value, out),
+        "http-opts" => flatten_http_opts(value, out),
+        "obfs-opts" => flatten_obfs_opts(value, out),
+        _ => return false,
+    }
+    true
+}
+
+fn flatten_host_header(value: &str, out: &mut Vec<Param>) {
+    if let Some(map) = yaml_mapping(value) {
+        push_opt(out, "host", block_string(&map, "host"));
+    }
+}
+
+fn flatten_reality_opts(value: &str, out: &mut Vec<Param>) {
+    if let Some(map) = yaml_mapping(value) {
+        push_opt(
+            out,
+            "pbk",
+            block_string(&map, "public-key").or_else(|| block_string(&map, "public_key")),
+        );
+        push_opt(
+            out,
+            "sid",
+            block_string(&map, "short-id").or_else(|| block_string(&map, "short_id")),
+        );
+    }
+}
+
+fn flatten_grpc_opts(value: &str, out: &mut Vec<Param>) {
+    if let Some(map) = yaml_mapping(value) {
+        push_opt(
+            out,
+            "servicename",
+            block_string(&map, "grpc-service-name").or_else(|| block_string(&map, "serviceName")),
+        );
+    }
+}
+
+fn flatten_h2_opts(value: &str, out: &mut Vec<Param>) {
+    if let Some(map) = yaml_mapping(value) {
+        push_opt(out, "host", block_string(&map, "host"));
+        push_opt(out, "path", block_string(&map, "path"));
+    }
+}
+
+fn flatten_http_opts(value: &str, out: &mut Vec<Param>) {
+    if let Some(map) = yaml_mapping(value) {
+        push_opt(out, "path", block_string(&map, "path"));
+        if let Some(headers) = block_value(&map, "headers").and_then(|v| v.as_mapping()) {
+            push_opt(out, "host", block_string(headers, "host"));
+        }
+    }
+}
+
+/// Snell spells its obfuscation as a nested block; the URI form is the flat
+/// `obfs` / `obfs-host` pair.
+fn flatten_obfs_opts(value: &str, out: &mut Vec<Param>) {
+    if let Some(map) = yaml_mapping(value) {
+        push_opt(out, "obfs", block_string(&map, "mode"));
+        push_opt(out, "obfs-host", block_string(&map, "host"));
     }
 }
 
@@ -1560,6 +1631,189 @@ mod tests {
                 "must reject: {payload:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_error_kinds_render_their_wire_names() {
+        for (kind, expected) in [
+            (ParseErrorKind::MalformedPayload, "malformed-payload"),
+            (ParseErrorKind::MissingField, "missing-field"),
+            (ParseErrorKind::InvalidField, "invalid-field"),
+            (ParseErrorKind::OverCap, "over-cap"),
+        ] {
+            assert_eq!(kind.as_str(), expected);
+        }
+    }
+
+    /// The `tls` toggle has one target spelling per scheme family and no
+    /// meaning outside it: a wrong target leaves the node on plaintext.
+    #[test]
+    fn clash_tls_toggle_translates_by_scheme() {
+        let vless = |tls: &str| {
+            serialize(
+                &clash_entries(&format!(
+                    "proxies:\n  - {{name: n, type: vless, server: h.example.com, port: 443, uuid: u, tls: {tls}}}\n"
+                ))[0],
+            )
+        };
+        for on in ["true", "TLS"] {
+            let line = vless(on);
+            assert_eq!(entry_for(&line).param("security"), Some("tls"), "{line}");
+        }
+        assert_eq!(vless("false"), "vless://u@h.example.com:443#n");
+
+        let trojan = serialize(
+            &clash_entries(
+                "proxies:\n  - {name: n, type: trojan, server: h.example.com, port: 443, password: p, tls: true}\n",
+            )[0],
+        );
+        assert_eq!(entry_for(&trojan).param("security"), Some("tls"));
+
+        // vmess JSON spells the same state as the string `tls`
+        let vmess = serialize(
+            &clash_entries(
+                "proxies:\n  - {name: n, type: vmess, server: h.example.com, port: 443, uuid: u, tls: true}\n",
+            )[0],
+        );
+        assert_eq!(entry_for(&vmess).param("tls"), Some("tls"));
+
+        // A scheme without a toggle spelling passes the field through
+        let hy2 = serialize(
+            &clash_entries(
+                "proxies:\n  - {name: n, type: hysteria2, server: h.example.com, port: 443, password: p, tls: true}\n",
+            )[0],
+        );
+        assert_eq!(entry_for(&hy2).param("tls"), Some("true"));
+    }
+
+    /// `skip-cert-verify` splits into two URI spellings by scheme; on any
+    /// other scheme a truthy value emits nothing at all.
+    #[test]
+    fn clash_skip_cert_verify_translates_by_scheme() {
+        let serialized = |item: &str| serialize(&clash_entries(item)[0]);
+
+        for item in [
+            "proxies:\n  - {name: n, type: vless, server: h.example.com, port: 443, uuid: u, skip-cert-verify: true}\n",
+            "proxies:\n  - {name: n, type: vmess, server: h.example.com, port: 443, uuid: u, skip-cert-verify: true}\n",
+            "proxies:\n  - {name: n, type: trojan, server: h.example.com, port: 443, password: p, skip-cert-verify: true}\n",
+        ] {
+            let back = entry_for(&serialized(item));
+            assert_eq!(back.param("allowInsecure"), Some("1"), "{item}");
+        }
+        for item in [
+            "proxies:\n  - {name: n, type: hysteria2, server: h.example.com, port: 443, password: p, skip-cert-verify: true}\n",
+            "proxies:\n  - {name: n, type: anytls, server: h.example.com, port: 443, password: p, skip-cert-verify: true}\n",
+        ] {
+            let back = entry_for(&serialized(item));
+            assert_eq!(back.param("insecure"), Some("1"), "{item}");
+        }
+
+        let socks = serialized(
+            "proxies:\n  - {name: n, type: socks5, server: h.example.com, port: 443, skip-cert-verify: true}\n",
+        );
+        let back = entry_for(&socks);
+        assert_eq!(back.param("insecure"), None, "{socks}");
+        assert_eq!(back.param_ignore_case("skip-cert-verify"), None, "{socks}");
+
+        assert_eq!(
+            serialized(
+                "proxies:\n  - {name: n, type: vless, server: h.example.com, port: 443, uuid: u, skip-cert-verify: false}\n",
+            ),
+            "vless://u@h.example.com:443#n"
+        );
+    }
+
+    /// Every structured block has its URI scalar pair, including the
+    /// snake_case and camelCase aliases a feed may use instead of mihomo's
+    /// hyphenated spelling.
+    #[test]
+    fn clash_block_params_flatten_onto_uri_scalars() {
+        let vless = |extra: &str| {
+            serialize(
+                &clash_entries(&format!(
+                    "proxies:\n  - {{name: n, type: vless, server: h.example.com, port: 443, uuid: u, {extra}}}\n"
+                ))[0],
+            )
+        };
+
+        let line = vless("network: ws, ws-headers: {Host: wh.example.com}");
+        assert_eq!(entry_for(&line).param("host"), Some("wh.example.com"));
+
+        // ws-opts carries the same header mapping under its own key
+        let line = vless("network: ws, ws-opts: {path: /wp, headers: {Host: hw.example.com}}");
+        let back = entry_for(&line);
+        assert_eq!(back.param("path"), Some("/wp"));
+        assert_eq!(back.param("host"), Some("hw.example.com"));
+
+        // grpc: mihomo hyphen, then the camelCase alias
+        let line = vless("network: grpc, grpc-opts: {grpc-service-name: svc}");
+        assert_eq!(entry_for(&line).param("servicename"), Some("svc"));
+        let line = vless("network: grpc, grpc-opts: {serviceName: svc9}");
+        assert_eq!(entry_for(&line).param("servicename"), Some("svc9"));
+
+        // reality: the snake_case aliases exercise the fallback lookup of the
+        // block below (the forced `security=reality` rewrite keys off the
+        // hyphen spelling only, pinned by the hyphen test above)
+        let line = vless("reality-opts: {public_key: PBK9, short_id: zz}");
+        let back = entry_for(&line);
+        assert_eq!(back.param("pbk"), Some("PBK9"));
+        assert_eq!(back.param("sid"), Some("zz"));
+
+        let line = vless("network: h2, h2-opts: {host: [a.com], path: /p9}");
+        let back = entry_for(&line);
+        assert_eq!(back.param("host"), Some("a.com"));
+        assert_eq!(back.param("path"), Some("/p9"));
+
+        // http-opts: headers nest one level deeper, and without them only
+        // the path is emitted
+        let line = vless("network: http, http-opts: {path: /x, headers: {Host: hh}}");
+        let back = entry_for(&line);
+        assert_eq!(back.param("path"), Some("/x"));
+        assert_eq!(back.param("host"), Some("hh"));
+        let line = vless("network: http, http-opts: {path: /y}");
+        let back = entry_for(&line);
+        assert_eq!(back.param("path"), Some("/y"));
+        assert_eq!(back.param("host"), None);
+
+        let snell = serialize(
+            &clash_entries(
+                "proxies:\n  - {name: n, type: snell, server: 1.2.3.4, port: 44046, psk: p, obfs-opts: {mode: http, host: bing.com}}\n",
+            )[0],
+        );
+        let back = entry_for(&snell);
+        assert_eq!(back.param("obfs"), Some("http"));
+        assert_eq!(back.param("obfs-host"), Some("bing.com"));
+    }
+
+    /// A block holding a plain scalar (not a mapping) has no URI spelling
+    /// and is dropped instead of leaking its text into the query.
+    #[test]
+    fn clash_scalar_blocks_are_dropped() {
+        let line = serialize(
+            &clash_entries(
+                "proxies:\n  - {name: n, type: vless, server: h.example.com, port: 443, uuid: u, network: ws, ws-opts: 5, ws-headers: nope}\n",
+            )[0],
+        );
+        let back = entry_for(&line);
+        assert_eq!(back.param("path"), None, "{line}");
+        assert_eq!(back.param("host"), None, "{line}");
+        assert!(!line.contains("ws-opts"), "{line}");
+        assert!(!line.contains("ws-headers"), "{line}");
+    }
+
+    /// A parameter that translates to nothing (empty value) is dropped
+    /// rather than emitted as `key=`; an untranslated key passes through.
+    #[test]
+    fn clash_empty_translation_is_dropped_and_unknown_keys_pass_through() {
+        let line = serialize(
+            &clash_entries(
+                "proxies:\n  - {name: n, type: vless, server: h.example.com, port: 443, uuid: u, servername: '', ws-path: '', note: hello}\n",
+            )[0],
+        );
+        let back = entry_for(&line);
+        assert_eq!(back.param_ignore_case("servername"), None, "{line}");
+        assert_eq!(back.param("path"), None, "{line}");
+        assert_eq!(back.param_ignore_case("note"), Some("hello"), "{line}");
     }
 
     /// End to end: an alias bomb is refused before it reaches the YAML

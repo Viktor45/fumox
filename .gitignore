@@ -60,5 +60,7 @@ test2.txt
 test-sing.txt
 test-sing2.txt
 .zcodeignore
+.metrics/
+tools/
 fumox.wiki/
 

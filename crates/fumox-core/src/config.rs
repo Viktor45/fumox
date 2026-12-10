@@ -2027,20 +2027,25 @@ pub mod bounds {
             .map(|(_, range)| *range)
     }
 
+    /// One end of the accepted range of `dotted_key`, rendered for an HTML
+    /// attribute. `pick` selects the end; a setting with no range yields an
+    /// empty string rather than a made-up number.
+    fn bound_attr(dotted_key: &str, pick: impl Fn(Range) -> u64) -> String {
+        range_of(dotted_key)
+            .map(|r| pick(r).to_string())
+            .unwrap_or_default()
+    }
+
     /// `min` rendered for an HTML attribute. A setting with no range
     /// yields an empty string rather than a made-up zero.
     pub fn min_attr(dotted_key: &str) -> String {
-        range_of(dotted_key)
-            .map(|r| r.min.to_string())
-            .unwrap_or_default()
+        bound_attr(dotted_key, |r| r.min)
     }
 
     /// `max` rendered for an HTML attribute. A setting with no range
     /// yields an empty string rather than a made-up number.
     pub fn max_attr(dotted_key: &str) -> String {
-        range_of(dotted_key)
-            .map(|r| r.max.to_string())
-            .unwrap_or_default()
+        bound_attr(dotted_key, |r| r.max)
     }
 
     /// The range as an operator reads it: `1..=86400`.
@@ -2877,6 +2882,24 @@ probe_results_days = 7
                 range.min,
                 range.max
             );
+        }
+    }
+
+    /// The two HTML attribute renderers are one pipeline: each picks one
+    /// end of the same range. Both must agree with the table and render an
+    /// empty string for a key with no range rather than a made-up zero.
+    /// Characterization for extracting the shared body into `bound_attr`:
+    /// the values below are the exact strings the server template got
+    /// before the extraction.
+    #[test]
+    fn the_bounds_attr_renderers_pick_one_end_of_the_same_range() {
+        assert_eq!(bounds::min_attr("fetch.max_response_bytes"), "1024");
+        assert_eq!(bounds::max_attr("fetch.max_response_bytes"), "268435456");
+        assert_eq!(bounds::min_attr("server.bind"), "");
+        assert_eq!(bounds::max_attr("server.bind"), "");
+        for (key, range) in bounds::RANGES {
+            assert_eq!(bounds::min_attr(key), range.min.to_string());
+            assert_eq!(bounds::max_attr(key), range.max.to_string());
         }
     }
 

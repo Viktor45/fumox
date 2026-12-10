@@ -120,45 +120,92 @@ impl std::error::Error for ConfigWriteError {
 impl PartialEq for ConfigWriteError {
     fn eq(&self, other: &Self) -> bool {
         use ConfigWriteError as E;
+        // The long patterns live in their own comparison helpers, so the arms
+        // here fit on one line and the compared fields are spelled out once.
         match (self, other) {
             (E::Unwritable(a), E::Unwritable(b)) => a == b,
-            (
-                E::Parse {
-                    path: a,
-                    message: m,
-                    line: la,
-                    column: ca,
-                },
-                E::Parse {
-                    path: b,
-                    message: n,
-                    line: lb,
-                    column: cb,
-                },
-            ) => a == b && m == n && la == lb && ca == cb,
-            (
-                E::SectionConflict { section: a, key: k },
-                E::SectionConflict { section: b, key: l },
-            ) => a == b && k == l,
             (E::InvalidKey(a), E::InvalidKey(b)) => a == b,
             (E::Conflict { path: a }, E::Conflict { path: b }) => a == b,
-            (
-                E::InvalidDocument {
-                    path: a,
-                    message: m,
-                },
-                E::InvalidDocument {
-                    path: b,
-                    message: n,
-                },
-            ) => a == b && m == n,
-            // `io::Error` has no equality; the kind at the same path is
-            // the meaningful part of the failure
-            (E::Io { path: a, source: s }, E::Io { path: b, source: t }) => {
-                a == b && s.kind() == t.kind()
-            }
+            (E::Parse { .. }, E::Parse { .. }) => parse_eq(self, other),
+            (E::SectionConflict { .. }, E::SectionConflict { .. }) => conflict_eq(self, other),
+            (E::InvalidDocument { .. }, E::InvalidDocument { .. }) => document_eq(self, other),
+            (E::Io { .. }, E::Io { .. }) => io_eq(self, other),
             _ => false,
         }
+    }
+}
+
+/// Field-wise equality of two [`ConfigWriteError::Parse`] failures.
+fn parse_eq(a: &ConfigWriteError, b: &ConfigWriteError) -> bool {
+    match (a, b) {
+        (
+            ConfigWriteError::Parse {
+                path: pa,
+                message: ma,
+                line: la,
+                column: ca,
+            },
+            ConfigWriteError::Parse {
+                path: pb,
+                message: mb,
+                line: lb,
+                column: cb,
+            },
+        ) => (pa, ma, la, ca) == (pb, mb, lb, cb),
+        _ => false,
+    }
+}
+
+/// Field-wise equality of two [`ConfigWriteError::SectionConflict`] failures.
+fn conflict_eq(a: &ConfigWriteError, b: &ConfigWriteError) -> bool {
+    match (a, b) {
+        (
+            ConfigWriteError::SectionConflict {
+                section: sa,
+                key: ka,
+            },
+            ConfigWriteError::SectionConflict {
+                section: sb,
+                key: kb,
+            },
+        ) => (sa, ka) == (sb, kb),
+        _ => false,
+    }
+}
+
+/// Field-wise equality of two [`ConfigWriteError::InvalidDocument`] failures.
+fn document_eq(a: &ConfigWriteError, b: &ConfigWriteError) -> bool {
+    match (a, b) {
+        (
+            ConfigWriteError::InvalidDocument {
+                path: pa,
+                message: ma,
+            },
+            ConfigWriteError::InvalidDocument {
+                path: pb,
+                message: mb,
+            },
+        ) => (pa, ma) == (pb, mb),
+        _ => false,
+    }
+}
+
+/// Field-wise equality of two [`ConfigWriteError::Io`] failures:
+/// `io::Error` has no equality, the kind at the same path is the meaningful
+/// part of the failure.
+fn io_eq(a: &ConfigWriteError, b: &ConfigWriteError) -> bool {
+    match (a, b) {
+        (
+            ConfigWriteError::Io {
+                path: pa,
+                source: sa,
+            },
+            ConfigWriteError::Io {
+                path: pb,
+                source: sb,
+            },
+        ) => (pa, sa.kind()) == (pb, sb.kind()),
+        _ => false,
     }
 }
 
@@ -479,34 +526,19 @@ impl ConfigLock {
     /// else's change.
     #[cfg(unix)]
     fn acquire(path: &Path) -> Option<Self> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-
         let lock_path = lock_file_path(path);
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).mode(0o600);
-        let file = match options.open(&lock_path) {
+        let file = match open_lock_file(&lock_path) {
             Ok(file) => file,
             Err(err) => {
-                // The directory may be read-only while the lock file is
-                // still there: a read-only descriptor can be locked
-                match std::fs::File::open(&lock_path) {
-                    Ok(file) => file,
-                    Err(_) => {
-                        tracing::warn!(
-                            error = %err,
-                            path = %lock_path.display(),
-                            "config lock unavailable; concurrent saves are not serialised"
-                        );
-                        return None;
-                    }
-                }
+                tracing::warn!(
+                    error = %err,
+                    path = %lock_path.display(),
+                    "config lock unavailable; concurrent saves are not serialised"
+                );
+                return None;
             }
         };
-        // SAFETY: `file` owns a valid descriptor for the lock file
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
+        if let Err(err) = lock_exclusive(&file) {
             tracing::warn!(
                 error = %err,
                 path = %lock_path.display(),
@@ -534,6 +566,38 @@ fn lock_file_path(path: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "app.toml".to_string());
     parent.join(format!(".{name}.lock"))
+}
+
+/// Open the lock file for locking, creating it when it is absent.
+///
+/// The directory may be read-only while the lock file is still there: an
+/// existing file is then opened read-only, which still takes the lock. The
+/// error of the create attempt is what is reported, it is the one that says
+/// why the lock file could not be made; `None` means neither open worked.
+#[cfg(unix)]
+fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).mode(0o600);
+    match options.open(lock_path) {
+        Ok(file) => Ok(file),
+        Err(err) => std::fs::File::open(lock_path).map_err(|_| err),
+    }
+}
+
+/// Exclusive `flock` on an open lock file.
+#[cfg(unix)]
+fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `file` owns a valid descriptor for the lock file
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Fingerprint of the bytes at `path`: the hex sha256 of the file, or the
@@ -671,37 +735,53 @@ fn process_is_alive(_pid: u32) -> bool {
 /// config, with the token in it.
 #[cfg(unix)]
 fn write_tmp_preserving_mode(original: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let mode = std::fs::metadata(original)
         .map(|meta| meta.permissions().mode())
         .unwrap_or(0o600);
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
         .open(tmp)?;
-    // The kernel masks the creation mode with the process umask, so a 0660
-    // config under the usual 022 umask would come back 0640. The exact bits
-    // are set again on the descriptor: `fchmod` is not umasked, and the
-    // mode is applied before the bytes
-    let result = file
-        .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
-        .and_then(|()| file.write_all(bytes))
-        .and_then(|()| file.sync_all());
-    if result.is_err() {
-        drop(file);
-        remove_tmp(tmp);
-    }
-    result
+    finish_tmp(file, tmp, mode, bytes)
 }
 
 #[cfg(not(unix))]
 fn write_tmp_preserving_mode(_original: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file = std::fs::File::create(tmp)?;
+    finish_tmp(file, tmp, 0o600, bytes)
+}
+
+/// The exact creation mode, without the umask.
+///
+/// The kernel masks the creation mode with the process umask, so a 0660
+/// config under the usual 022 umask would come back 0640. The exact bits are
+/// set again on the descriptor: `fchmod` is not umasked, and the mode is
+/// applied before the bytes. Non-Unix platforms have no mode to apply.
+#[cfg(unix)]
+fn set_exact_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
+}
+
+#[cfg(not(unix))]
+fn set_exact_mode(_file: &std::fs::File, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Take over a freshly created tmp: set its mode, write the body, fsync. The
+/// fsync runs before the handle drops, so a crash cannot leave a truncated
+/// config in place. A failure after the creation removes the file again, it
+/// is a copy of the config, with the token in it.
+fn finish_tmp(mut file: std::fs::File, tmp: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::File::create(tmp)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+
+    let result = set_exact_mode(&file, mode)
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all());
     if result.is_err() {
         drop(file);
         remove_tmp(tmp);
@@ -1147,32 +1227,39 @@ pub fn create_private_file_atomic(path: &Path, contents: &str) -> std::io::Resul
         .to_string_lossy()
         .into_owned();
 
-    let mut tmp = None;
-    for _ in 0..TMP_NAME_ATTEMPTS {
-        let n = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let candidate = parent.join(tmp_name(&file_name, std::process::id(), n));
-        match write_tmp_preserving_mode(path, &candidate, contents.as_bytes()) {
-            Ok(()) => {
-                tmp = Some(candidate);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let Some(tmp) = tmp else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("no free temporary file name next to {}", path.display()),
-        ));
-    };
-
+    let tmp = write_create_tmp(path, parent, &file_name, contents)?;
     if let Err(err) = std::fs::rename(&tmp, path) {
         remove_tmp(&tmp);
         return Err(err);
     }
     sync_parent_dir(parent);
     Ok(())
+}
+
+/// Write the tmp file of a create, returning its path. On Unix a name that is
+/// taken belongs to somebody else and is retried with the next counter value;
+/// running out of attempts is an `AlreadyExists` naming the config. The
+/// non-Unix `File::create` truncates a taken name instead of failing, so there
+/// the first attempt always wins.
+fn write_create_tmp(
+    path: &Path,
+    parent: &Path,
+    file_name: &str,
+    contents: &str,
+) -> std::io::Result<PathBuf> {
+    for _ in 0..TMP_NAME_ATTEMPTS {
+        let n = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(tmp_name(file_name, std::process::id(), n));
+        match write_tmp_preserving_mode(path, &candidate, contents.as_bytes()) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free temporary file name next to {}", path.display()),
+    ))
 }
 
 /// The reference `app.toml` shipped inside the crate
@@ -2436,5 +2523,290 @@ mod tests {
             matches!(result, Ok(Writability::Writable)),
             "a bare relative name in a writable CWD must be writable, got {result:?}"
         );
+    }
+
+    /// Every variant compares field by field, and two different variants are
+    /// never equal: an assertion for a parse failure must not be satisfied
+    /// by an I/O failure.
+    #[test]
+    fn equal_errors_compare_field_by_field_and_variants_stay_distinct() {
+        let p = || PathBuf::from("config/app.toml");
+        let q = || PathBuf::from("config/other.toml");
+
+        assert_eq!(
+            ConfigWriteError::Unwritable(p()),
+            ConfigWriteError::Unwritable(p())
+        );
+        assert_ne!(
+            ConfigWriteError::Unwritable(p()),
+            ConfigWriteError::Unwritable(q())
+        );
+
+        let parse =
+            |path: PathBuf, message: &str, line: usize, column: usize| ConfigWriteError::Parse {
+                path,
+                message: message.into(),
+                line,
+                column,
+            };
+        assert_eq!(parse(p(), "bad", 2, 3), parse(p(), "bad", 2, 3));
+        assert_ne!(parse(p(), "bad", 2, 3), parse(q(), "bad", 2, 3));
+        assert_ne!(parse(p(), "bad", 2, 3), parse(p(), "worse", 2, 3));
+        assert_ne!(parse(p(), "bad", 2, 3), parse(p(), "bad", 9, 3));
+        assert_ne!(parse(p(), "bad", 2, 3), parse(p(), "bad", 2, 9));
+
+        let conflict = |section: &str, key: &str| ConfigWriteError::SectionConflict {
+            section: section.into(),
+            key: key.into(),
+        };
+        assert_eq!(
+            conflict("server", "server.bind"),
+            conflict("server", "server.bind")
+        );
+        assert_ne!(
+            conflict("server", "server.bind"),
+            conflict("admin", "server.bind")
+        );
+        assert_ne!(
+            conflict("server", "server.bind"),
+            conflict("server", "server.run")
+        );
+
+        assert_eq!(
+            ConfigWriteError::InvalidKey("a".into()),
+            ConfigWriteError::InvalidKey("a".into())
+        );
+        assert_ne!(
+            ConfigWriteError::InvalidKey("a".into()),
+            ConfigWriteError::InvalidKey("b".into())
+        );
+
+        assert_eq!(
+            ConfigWriteError::Conflict { path: p() },
+            ConfigWriteError::Conflict { path: p() }
+        );
+        assert_ne!(
+            ConfigWriteError::Conflict { path: p() },
+            ConfigWriteError::Conflict { path: q() }
+        );
+
+        let invalid_doc = |message: &str| ConfigWriteError::InvalidDocument {
+            path: p(),
+            message: message.into(),
+        };
+        assert_eq!(invalid_doc("unknown key"), invalid_doc("unknown key"));
+        assert_ne!(invalid_doc("unknown key"), invalid_doc("wrong type"));
+
+        let io = |path: PathBuf, kind: std::io::ErrorKind| ConfigWriteError::Io {
+            path,
+            source: std::io::Error::from(kind),
+        };
+        assert_eq!(
+            io(p(), std::io::ErrorKind::PermissionDenied),
+            io(p(), std::io::ErrorKind::PermissionDenied)
+        );
+        assert_ne!(
+            io(p(), std::io::ErrorKind::PermissionDenied),
+            io(p(), std::io::ErrorKind::NotFound)
+        );
+        assert_ne!(
+            io(p(), std::io::ErrorKind::NotFound),
+            io(q(), std::io::ErrorKind::NotFound)
+        );
+
+        // The catch-all: two different variants are not equal, whatever
+        // their fields hold
+        assert_ne!(
+            ConfigWriteError::Unwritable(p()),
+            ConfigWriteError::Conflict { path: p() }
+        );
+        assert_ne!(
+            io(p(), std::io::ErrorKind::NotFound),
+            ConfigWriteError::Unwritable(p())
+        );
+    }
+
+    /// The lock file may be a directory (left by something else). Opening it
+    /// read-write fails, but it still opens read-only and can be locked, so
+    /// the saves stay serialised.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_path_that_is_a_directory_is_still_locked() {
+        let dir = tmp_dir("lock-dir");
+        let path = dir.join("app.toml");
+        std::fs::create_dir(lock_file_path(&path)).unwrap();
+
+        let lock = ConfigLock::acquire(&path);
+        assert!(lock.is_some(), "a directory lock path must still lock");
+        drop(lock);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A config directory that cannot hold the lock file yields no lock at
+    /// all instead of an error: the panel cannot write there anyway, and the
+    /// fingerprint check still guards a write. The give-up is logged with the
+    /// path and the cause, that is where an operator finds the broken
+    /// directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_lock_directory_yields_no_lock() {
+        let dir = tmp_dir("lock-missing");
+        let path = dir.join("no-such-dir").join("app.toml");
+
+        let (make_writer, captured) = crate::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+
+        let lock = crate::logging::capture::with_default(subscriber, || ConfigLock::acquire(&path));
+        assert!(lock.is_none());
+
+        let log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains(&lock_file_path(&path).display().to_string()),
+            "the give-up must be logged with the lock path: {log}"
+        );
+        assert!(
+            log.contains("No such file or directory"),
+            "the give-up must be logged with the cause: {log}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A held lock blocks the next writer until it is dropped: two saves must
+    /// not interleave their read-modify-write.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_lock_blocks_the_next_writer_until_dropped() {
+        let dir = tmp_dir("lock-held");
+        let path = dir.join("app.toml");
+        let first = ConfigLock::acquire(&path).expect("the first acquire must take the lock");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                let second = ConfigLock::acquire(&path);
+                let _ = tx.send(second.is_some());
+            }
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the second writer must wait for the held lock"
+        );
+        drop(first);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the lock must be released on drop"),
+            "the second acquire must get the lock once it is free"
+        );
+        writer.join().unwrap();
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A path with no file name cannot be created: the tmp name needs a stem.
+    /// The trailing `..` keeps the path inside the temp dir, and the missing
+    /// directory before it keeps the path itself absent, so the lock file does
+    /// not land in the crate root (a bare `""` would resolve to the CWD).
+    #[test]
+    fn creating_a_config_without_a_file_name_is_invalid_input() {
+        let dir = tmp_dir("create-no-name");
+        let path = dir.join("no-such-dir").join("..");
+
+        let err = create_private_file_atomic(&path, "x").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A missing parent directory surfaces the raw `NotFound`, it is not
+    /// swallowed into a success.
+    #[test]
+    fn creating_a_config_in_a_missing_directory_reports_the_io_error() {
+        let dir = tmp_dir("create-missing-parent");
+        let path = dir.join("no-such-dir").join("app.toml");
+
+        let err = create_private_file_atomic(&path, "x").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every tmp name being taken is a refusal with `AlreadyExists`, not a
+    /// silent overwrite of a stranger's tmp. The name carries a process-wide
+    /// counter, so the window is wider than the counter can drift under the
+    /// tests running alongside. Unix-only: the non-Unix `File::create`
+    /// truncates an existing file instead of failing, so no name is ever
+    /// refused there and the first attempt wins.
+    #[cfg(unix)]
+    #[test]
+    fn a_create_with_every_tmp_name_taken_reports_already_exists() {
+        let dir = tmp_dir("create-taken");
+        let path = dir.join("exhaust.toml");
+        for n in 0..4096u64 {
+            std::fs::write(
+                dir.join(tmp_name("exhaust.toml", std::process::id(), n)),
+                b"taken",
+            )
+            .unwrap();
+        }
+
+        let err = create_private_file_atomic(&path, "new").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!path.exists(), "a refused create must not land the config");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A rename that fails (the target path ends in a slash and no directory
+    /// of that name exists) removes the tmp again: the create failed, and the
+    /// tmp is a copy of the token.
+    #[test]
+    fn a_failed_rename_removes_the_tmp_of_a_create() {
+        let dir = tmp_dir("create-rename-fail");
+        let path = PathBuf::from(format!("{}/app.toml/", dir.display()));
+
+        assert!(create_private_file_atomic(&path, "x").is_err());
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the failed create leaked a tmp: {leftovers:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A failed write after the tmp was created removes it again: the file is
+    /// a copy of the config with `[admin].token` in it. A read-only
+    /// descriptor reproduces the failure deterministically.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_tmp_write_removes_the_tmp_again() {
+        let dir = tmp_dir("tmp-write-fail");
+        let tmp = dir.join(".app.toml.tmp.7.7");
+        drop(std::fs::File::create(&tmp).unwrap());
+        let file = std::fs::File::open(&tmp).unwrap();
+
+        let err = finish_tmp(file, &tmp, 0o600, b"payload").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        assert!(
+            !tmp.exists(),
+            "the failed tmp must be removed, it holds the token"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

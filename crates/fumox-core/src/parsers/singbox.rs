@@ -542,10 +542,7 @@ fn native_tls_params(tls: &Map<String, Value>, security: Option<&str>, params: &
     // An explicit `enabled: false` switches REALITY off, public key or not
     // Without the switch the legacy lenient mode applies: a public key means
     // REALITY
-    let reality_on = reality.is_some_and(|r| match r.get("enabled").and_then(Value::as_bool) {
-        Some(enabled) => enabled,
-        None => str_field(r, "public_key").is_some(),
-    });
+    let reality_on = reality.is_some_and(native_reality_on);
     if !enabled && !reality_on {
         return;
     }
@@ -555,13 +552,32 @@ fn native_tls_params(tls: &Map<String, Value>, security: Option<&str>, params: &
         None => {}
     }
     if reality_on && let Some(reality) = reality {
-        if let Some(pbk) = str_field(reality, "public_key") {
-            push_param(params, true, "pbk", pbk);
-        }
-        if let Some(sid) = str_field(reality, "short_id") {
-            push_param(params, true, "sid", sid);
-        }
+        native_reality_params(reality, params);
     }
+    native_tls_identity_params(tls, params);
+}
+
+/// The lenient REALITY switch: without an explicit `enabled`, a public key
+/// means REALITY.
+fn native_reality_on(reality: &Map<String, Value>) -> bool {
+    match reality.get("enabled").and_then(Value::as_bool) {
+        Some(enabled) => enabled,
+        None => str_field(reality, "public_key").is_some(),
+    }
+}
+
+/// The REALITY identity fields (`pbk`/`sid`).
+fn native_reality_params(reality: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(pbk) = str_field(reality, "public_key") {
+        push_param(params, true, "pbk", pbk);
+    }
+    if let Some(sid) = str_field(reality, "short_id") {
+        push_param(params, true, "sid", sid);
+    }
+}
+
+/// The TLS identity fields shared by every scheme.
+fn native_tls_identity_params(tls: &Map<String, Value>, params: &mut Vec<Param>) {
     if let Some(sni) = str_field(tls, "server_name") {
         push_param(params, true, "sni", sni);
     }
@@ -580,6 +596,10 @@ fn native_tls_params(tls: &Map<String, Value>, security: Option<&str>, params: &
     }
 }
 
+/// The transport fields every native mapping consumes: the passthrough must
+/// not repeat them.
+const NATIVE_TRANSPORT_CONSUMED: &[&str] = &["type", "path", "host", "headers", "service_name"];
+
 /// Map the native `transport` object onto parameters; `network_key` is
 /// `type` for the URI-family schemes, `net` for vmess.
 fn native_transport_params(
@@ -591,63 +611,65 @@ fn native_transport_params(
         return;
     };
     push_param(params, true, network_key, network);
-    const CONSUMED: &[&str] = &["type", "path", "host", "headers", "service_name"];
     match network {
-        "ws" => {
-            if let Some(path) = str_field(transport, "path") {
-                push_param(params, true, "path", path);
-            }
-            if let Some(headers) = transport.get("headers").and_then(Value::as_object) {
-                if let Some(host) = headers.get("Host").and_then(Value::as_str) {
-                    push_param(params, true, "host", host);
-                }
-                // Headers other than `Host` are part of the handshake
-                // identity a client has to replay; they pass through as
-                // `headers.<name>` parameters, like the other unmapped
-                // fields
-                for (key, value) in headers {
-                    if key.eq_ignore_ascii_case("host") || value.is_null() {
-                        continue;
-                    }
-                    push_param(
-                        params,
-                        false,
-                        &format!("headers.{key}"),
-                        json_to_param_value(value),
-                    );
-                }
-            }
-        }
-        "httpupgrade" => {
-            if let Some(path) = str_field(transport, "path") {
-                push_param(params, true, "path", path);
-            }
-            if let Some(host) = str_field(transport, "host") {
-                push_param(params, true, "host", host);
-            }
-        }
-        "grpc" => {
-            if let Some(service) = str_field(transport, "service_name") {
-                push_param(params, true, "serviceName", service);
-            }
-        }
-        "http" | "h2" => {
-            if let Some(host) = string_or_joined_array(transport.get("host")) {
-                push_param(params, true, "host", host);
-            }
-            if let Some(path) = str_field(transport, "path") {
-                push_param(params, true, "path", path);
-            }
-        }
+        "ws" => native_ws_params(transport, params),
+        "httpupgrade" => native_httpupgrade_params(transport, params),
+        "grpc" => native_grpc_params(transport, params),
+        "http" | "h2" => native_http_params(transport, params),
         _ => {}
     }
     // Unmapped transport fields (`early_data_header_name`, `max_early_data`,
     // xhttp `extra`, …) pass through under their sing-box names
-    for (key, value) in transport {
-        if CONSUMED.contains(&key.as_str()) || value.is_null() {
-            continue;
+    passthrough_settings(params, transport, NATIVE_TRANSPORT_CONSUMED);
+}
+
+fn native_ws_params(transport: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(path) = str_field(transport, "path") {
+        push_param(params, true, "path", path);
+    }
+    if let Some(headers) = transport.get("headers").and_then(Value::as_object) {
+        if let Some(host) = headers.get("Host").and_then(Value::as_str) {
+            push_param(params, true, "host", host);
         }
-        push_param(params, false, key, json_to_param_value(value));
+        // Headers other than `Host` are part of the handshake
+        // identity a client has to replay; they pass through as
+        // `headers.<name>` parameters, like the other unmapped
+        // fields
+        for (key, value) in headers {
+            if key.eq_ignore_ascii_case("host") || value.is_null() {
+                continue;
+            }
+            push_param(
+                params,
+                false,
+                &format!("headers.{key}"),
+                json_to_param_value(value),
+            );
+        }
+    }
+}
+
+fn native_httpupgrade_params(transport: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(path) = str_field(transport, "path") {
+        push_param(params, true, "path", path);
+    }
+    if let Some(host) = str_field(transport, "host") {
+        push_param(params, true, "host", host);
+    }
+}
+
+fn native_grpc_params(transport: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(service) = str_field(transport, "service_name") {
+        push_param(params, true, "serviceName", service);
+    }
+}
+
+fn native_http_params(transport: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(host) = string_or_joined_array(transport.get("host")) {
+        push_param(params, true, "host", host);
+    }
+    if let Some(path) = str_field(transport, "path") {
+        push_param(params, true, "path", path);
     }
 }
 
@@ -1036,59 +1058,73 @@ fn xray_security_params(
     security: Option<&str>,
     params: &mut Vec<Param>,
 ) {
-    // The value the security key carries when TLS is on (`security=tls`,
-    // `tls=tls`)
-    const TLS_ON: &str = "tls";
     match str_field(stream, "security") {
         Some("tls") => {
-            if let Some(key) = security {
-                push_param(params, true, key, TLS_ON);
-            }
+            push_tls_on(security, params);
             if let Some(tls) = stream.get("tlsSettings").and_then(Value::as_object) {
-                if let Some(sni) = str_field(tls, "serverName") {
-                    push_param(params, true, "sni", sni);
-                }
-                if let Some(fp) = str_field(tls, "fingerprint") {
-                    push_param(params, true, "fp", fp);
-                }
-                if let Some(alpn) = string_or_joined_array(tls.get("alpn")) {
-                    push_param(params, true, "alpn", alpn);
-                }
-                if xray_truthy(tls, "allowInsecure") {
-                    push_param(params, true, "insecure", "true");
-                }
+                xray_tls_settings_params(tls, params);
             }
         }
         Some("reality") => {
-            // REALITY is spelled through `security` in the URI family;
-            // vmess has no REALITY and keeps its `tls` spelling
-            match security {
-                Some("security") => push_param(params, true, "security", "reality"),
-                Some(key) => push_param(params, true, key, TLS_ON),
-                None => {}
-            }
+            push_reality_on(security, params);
             // `spiderX` is an Xray client-side crawler impersonation knob
             // (like `sockopt`) with no proxy-identity meaning and is
             // deliberately not read; the identity fields below are
             if let Some(reality) = stream.get("realitySettings").and_then(Value::as_object) {
-                if let Some(sni) = str_field(reality, "serverName") {
-                    push_param(params, true, "sni", sni);
-                }
-                if let Some(fp) = str_field(reality, "fingerprint") {
-                    push_param(params, true, "fp", fp);
-                }
-                if let Some(pbk) = str_field(reality, "publicKey") {
-                    push_param(params, true, "pbk", pbk);
-                }
-                if let Some(sid) = str_field(reality, "shortId") {
-                    push_param(params, true, "sid", sid);
-                }
-                if xray_truthy(reality, "allowInsecure") {
-                    push_param(params, true, "insecure", "true");
-                }
+                xray_reality_settings_params(reality, params);
             }
         }
         _ => {}
+    }
+}
+
+/// The TLS-on spelling of the scheme's key, when the scheme has one.
+fn push_tls_on(security: Option<&str>, params: &mut Vec<Param>) {
+    if let Some(key) = security {
+        push_param(params, true, key, "tls");
+    }
+}
+
+/// REALITY is spelled through `security` in the URI family; vmess has no
+/// REALITY and keeps its `tls` spelling.
+fn push_reality_on(security: Option<&str>, params: &mut Vec<Param>) {
+    match security {
+        Some("security") => push_param(params, true, "security", "reality"),
+        Some(key) => push_param(params, true, key, "tls"),
+        None => {}
+    }
+}
+
+fn xray_tls_settings_params(tls: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(sni) = str_field(tls, "serverName") {
+        push_param(params, true, "sni", sni);
+    }
+    if let Some(fp) = str_field(tls, "fingerprint") {
+        push_param(params, true, "fp", fp);
+    }
+    if let Some(alpn) = string_or_joined_array(tls.get("alpn")) {
+        push_param(params, true, "alpn", alpn);
+    }
+    if xray_truthy(tls, "allowInsecure") {
+        push_param(params, true, "insecure", "true");
+    }
+}
+
+fn xray_reality_settings_params(reality: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(sni) = str_field(reality, "serverName") {
+        push_param(params, true, "sni", sni);
+    }
+    if let Some(fp) = str_field(reality, "fingerprint") {
+        push_param(params, true, "fp", fp);
+    }
+    if let Some(pbk) = str_field(reality, "publicKey") {
+        push_param(params, true, "pbk", pbk);
+    }
+    if let Some(sid) = str_field(reality, "shortId") {
+        push_param(params, true, "sid", sid);
+    }
+    if xray_truthy(reality, "allowInsecure") {
+        push_param(params, true, "insecure", "true");
     }
 }
 
@@ -1652,6 +1688,157 @@ mod tests {
         assert_eq!(entry.param("host"), Some("a.example.net,b.example.net"));
         assert_eq!(entry.param("path"), Some("/h2"));
         assert_output_round_trip(&entry);
+    }
+
+    /// Native `h2`: the same mapping as `http`, the transport name is kept
+    /// as spelled.
+    #[test]
+    fn the_native_h2_transport_joins_the_host_array() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"h2","server":"h.example.com","server_port":443,
+                "uuid":"u1",
+                "transport":{"type":"h2","host":["a.example.net","b.example.net"],
+                             "path":"/h2"}}]}"#,
+        );
+        assert_eq!(entry.param("type"), Some("h2"));
+        assert_eq!(entry.param("host"), Some("a.example.net,b.example.net"));
+        assert_eq!(entry.param("path"), Some("/h2"));
+        assert_output_round_trip(&entry);
+    }
+
+    /// A transport block without `type` has no name of its own: the early
+    /// return maps nothing, not even its path or host.
+    #[test]
+    fn a_native_transport_without_a_type_maps_nothing() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"nt","server":"h.example.com","server_port":443,
+                "uuid":"u1","transport":{"path":"/p","host":"x.example.net"}}]}"#,
+        );
+        assert_eq!(entry.param("type"), None);
+        assert_eq!(entry.param("path"), None);
+        assert_eq!(entry.param("host"), None);
+    }
+
+    /// Headers other than `Host` on the native `ws` transport pass through
+    /// as `headers.<name>`; a null header value is skipped.
+    #[test]
+    fn the_native_ws_transport_passes_extra_headers_and_skips_nulls() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vmess","tag":"wh","server":"h.example.com","server_port":443,
+                "uuid":"u1",
+                "transport":{"type":"ws","path":"/w",
+                    "headers":{"Host":"ws.example.net","X-Custom":"v","X-Null":null}}}]}"#,
+        );
+        assert_eq!(entry.param("net"), Some("ws"));
+        assert_eq!(entry.param("host"), Some("ws.example.net"));
+        assert_eq!(entry.param("headers.X-Custom"), Some("v"));
+        assert_eq!(entry.param("headers.X-Null"), None);
+    }
+
+    /// An unknown native transport keeps its name and every unmapped field
+    /// under the sing-box spelling; a null field value is skipped.
+    #[test]
+    fn an_unknown_native_transport_passes_its_fields_through() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"q","server":"h.example.com","server_port":443,
+                "uuid":"u1","transport":{"type":"quic","extra":{"k":1},"nulled":null}}]}"#,
+        );
+        assert_eq!(entry.param("type"), Some("quic"));
+        assert_eq!(entry.param("extra"), Some(r#"{"k":1}"#));
+        assert_eq!(entry.param("nulled"), None);
+    }
+
+    /// Xray `httpupgradeSettings`: path and host map to their parameters,
+    /// the rest of the block passes through, null values are skipped.
+    #[test]
+    fn the_xray_httpupgrade_transport_maps_its_settings() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"protocol":"vless","tag":"xu",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","encryption":"none"}]}]},
+                "streamSettings":{"network":"httpupgrade","security":"none",
+                    "httpupgradeSettings":{"path":"/up","host":"up.example.net",
+                        "maxEarlyData":2048,
+                        "earlyDataHeaderName":"Sec-WebSocket-Protocol",
+                        "nulled":null}}}]}"#,
+        );
+        assert_eq!(entry.param("type"), Some("httpupgrade"));
+        assert_eq!(entry.param("path"), Some("/up"));
+        assert_eq!(entry.param("host"), Some("up.example.net"));
+        assert_eq!(entry.param("maxEarlyData"), Some("2048"));
+        assert_eq!(
+            entry.param("earlyDataHeaderName"),
+            Some("Sec-WebSocket-Protocol")
+        );
+        assert_eq!(entry.param("nulled"), None);
+        // Without its settings block the network still maps, nothing else
+        let bare = parse_one(
+            r#"{"outbounds":[{"protocol":"vless","tag":"xub",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","encryption":"none"}]}]},
+                "streamSettings":{"network":"httpupgrade","security":"none"}}]}"#,
+        );
+        assert_eq!(bare.param("type"), Some("httpupgrade"));
+        assert_eq!(bare.param("path"), None);
+        assert_eq!(bare.param("host"), None);
+    }
+
+    /// A REALITY block with a public key but no explicit `enabled` keeps
+    /// the legacy lenient mode: REALITY is on and the identity maps.
+    #[test]
+    fn a_native_reality_block_without_the_switch_is_still_reality() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"lr","server":"h.example.com","server_port":443,
+                "uuid":"u1",
+                "tls":{"reality":{"public_key":"PBK","short_id":"01ab"},
+                       "server_name":"s.example.net"}}]}"#,
+        );
+        assert_eq!(entry.param("security"), Some("reality"));
+        assert_eq!(entry.param("sni"), Some("s.example.net"));
+        assert_eq!(entry.param("pbk"), Some("PBK"));
+        assert_eq!(entry.param("sid"), Some("01ab"));
+        // The public key alone is enough; the short id is optional
+        let key_only = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"lo","server":"h.example.com",
+                "server_port":443,"uuid":"u1","tls":{"reality":{"public_key":"PBK2"}}}]}"#,
+        );
+        assert_eq!(key_only.param("security"), Some("reality"));
+        assert_eq!(key_only.param("pbk"), Some("PBK2"));
+        assert_eq!(key_only.param("sid"), None);
+    }
+
+    /// An explicit `reality.enabled: false` switches REALITY off even with a
+    /// public key: the TLS half still maps, the REALITY fields do not.
+    #[test]
+    fn an_explicitly_disabled_native_reality_block_is_off() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"dr","server":"h.example.com","server_port":443,
+                "uuid":"u1",
+                "tls":{"enabled":true,"server_name":"s.example.net",
+                       "reality":{"enabled":false,"public_key":"PBK"}}}]}"#,
+        );
+        assert_eq!(entry.param("security"), Some("tls"));
+        assert_eq!(entry.param("sni"), Some("s.example.net"));
+        assert_eq!(entry.param("pbk"), None);
+    }
+
+    /// Xray REALITY on vmess: vmess has no `security` spelling of its own,
+    /// so its `tls` key carries the TLS-on value; the identity fields map.
+    #[test]
+    fn the_xray_reality_on_vmess_uses_the_tls_spelling() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"protocol":"vmess","tag":"vr",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","security":"auto"}]}]},
+                "streamSettings":{"network":"tcp","security":"reality",
+                    "realitySettings":{"serverName":"s.example.net","fingerprint":"chrome",
+                        "publicKey":"PBK","shortId":"01ab"}}}]}"#,
+        );
+        assert_eq!(entry.param("tls"), Some("tls"));
+        assert_eq!(entry.param("sni"), Some("s.example.net"));
+        assert_eq!(entry.param("fp"), Some("chrome"));
+        assert_eq!(entry.param("pbk"), Some("PBK"));
+        assert_eq!(entry.param("sid"), Some("01ab"));
     }
 
     /// Xray plain TCP with HTTP obfuscation (`header.type: "http"`):

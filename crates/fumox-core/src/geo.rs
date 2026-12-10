@@ -180,18 +180,6 @@ pub struct TraceNameFacts {
     pub egress_asn: Option<String>,
 }
 
-impl TraceNameFacts {
-    /// Whether no trace fact is present.
-    pub fn is_empty(&self) -> bool {
-        self.speed_mbps.is_none()
-            && self.colo.is_none()
-            && self.loc.is_none()
-            && self.warp.is_none()
-            && self.egress_country.is_none()
-            && self.egress_asn.is_none()
-    }
-}
-
 /// Apply the rename template.
 ///
 /// Placeholders: `{flag}`, `{country}`, `{city}`, `{asn}`, `{asn_org}`,

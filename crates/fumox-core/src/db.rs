@@ -55,11 +55,18 @@ pub async fn connect_pool(cfg: &DatabaseConfig) -> crate::Result<SqlitePool> {
 /// restricted connections refuse. The probe therefore owns the schema even
 /// when it starts before the server does.
 pub async fn connect_probe_pool(cfg: &DatabaseConfig) -> crate::Result<SqlitePool> {
+    apply_probe_schema(cfg).await?;
+    connect_pool_with(cfg, WriteScope::ProbeOnly).await
+}
+
+/// Apply the schema for the probe, riding out write-lock contention.
+///
+/// The server may be migrating the same file right now: the pod layouts
+/// start both processes at once. SQLite serializes the writers, but the
+/// loser of that race gets SQLITE_BUSY once the busy timeout is over, and a
+/// failed migration would take the probe down. Retry for a while.
+async fn apply_probe_schema(cfg: &DatabaseConfig) -> crate::Result<()> {
     let schema_pool = connect_pool(cfg).await?;
-    // The server may be migrating the same file right now: the pod layouts
-    // start both processes at once. SQLite serializes the writers, but the
-    // loser of that race gets SQLITE_BUSY once the busy timeout is over,
-    // and a failed migration would take the probe down. Retry for a while
     let mut attempt = 0;
     loop {
         let outcome = migrate_with(
@@ -93,7 +100,7 @@ pub async fn connect_probe_pool(cfg: &DatabaseConfig) -> crate::Result<SqlitePoo
         }
     }
     drop(schema_pool);
-    connect_pool_with(cfg, WriteScope::ProbeOnly).await
+    Ok(())
 }
 
 async fn connect_pool_with(cfg: &DatabaseConfig, scope: WriteScope) -> crate::Result<SqlitePool> {
@@ -109,10 +116,33 @@ async fn connect_pool_with(cfg: &DatabaseConfig, scope: WriteScope) -> crate::Re
     }
     // Parent-directory creation, the pre-create of the file itself and the
     // chmod are blocking syscalls; run them off the async worker thread
-    // The 0600 mode has to be in place before SQLite opens the file: the
-    // `-wal` and `-shm` sidecars created at open time inherit the database
-    // file's mode, so a permissive file would spawn permissive sidecars
-    let path = cfg.path.clone();
+    prepare_database_file(&cfg.path).await?;
+
+    let pool = open_pool(cfg, scope).await?;
+    tracing::info!(
+        path = %cfg.path.display(),
+        max_connections = cfg.max_connections,
+        busy_timeout_ms = cfg.busy_timeout_ms,
+        journal_mode = "wal",
+        synchronous = ?cfg.synchronous,
+        "database pool opened"
+    );
+
+    // WAL keeps the page cache and the write-ahead log in sidecar files
+    // next to the database. They hold the same rows as the database
+    // itself, so they get the same mode; SQLite creates them lazily
+    secure_sidecars(&cfg.path).await?;
+    Ok(pool)
+}
+
+/// Create the parent directory and the database file, and set `0600` on the
+/// file, all off the async worker thread.
+///
+/// The `0600` mode has to be in place before SQLite opens the file: the
+/// `-wal` and `-shm` sidecars created at open time inherit the database
+/// file's mode, so a permissive file would spawn permissive sidecars.
+async fn prepare_database_file(path: &std::path::Path) -> crate::Result<()> {
+    let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         pre_create_db_file(&path)?;
         restrict_file_permissions(&path)
@@ -120,8 +150,28 @@ async fn connect_pool_with(cfg: &DatabaseConfig, scope: WriteScope) -> crate::Re
     .await
     .map_err(|err| {
         crate::Error::Database(format!("the database file preparation task failed: {err}"))
-    })??;
+    })?
+}
 
+/// Give the WAL sidecars the database's mode. Like [`prepare_database_file`],
+/// the stat/chmod loop is blocking work and stays off the worker thread.
+async fn secure_sidecars(path: &std::path::Path) -> crate::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || restrict_sidecar_permissions(&path))
+        .await
+        .map_err(|err| {
+            crate::Error::Database(format!("the database sidecar securing task failed: {err}"))
+        })?
+}
+
+/// Build the pool for `cfg`, with the write scope the caller established.
+///
+/// The path goes to SQLite as a `PathBuf`, never as a `sqlite:` URL string:
+/// sqlx parses that URL as a URI and percent-decodes it, so a path
+/// containing `%2F`, `?` or `#` names a different file than the one
+/// [`pre_create_db_file`] just created with mode 0600, the file nobody
+/// opens.
+async fn open_pool(cfg: &DatabaseConfig, scope: WriteScope) -> crate::Result<SqlitePool> {
     // We pre-created the file on Unix (0o600, mode set atomically at create
     // time, and an already-existing file restored right away). On non-Unix
     // platforms sqlx creates the file via create_if_missing(true); the
@@ -136,10 +186,6 @@ async fn connect_pool_with(cfg: &DatabaseConfig, scope: WriteScope) -> crate::Re
             true
         }
     };
-    // The path goes to SQLite as a `PathBuf`, never as a `sqlite:` URL
-    // string: sqlx parses that URL as a URI and percent-decodes it, so a
-    // path containing `%2F`, `?` or `#` names a different file than the one
-    // `pre_create_db_file` just created with mode 0600, the file nobody opens
     let options = SqliteConnectOptions::new()
         .filename(&cfg.path)
         .create_if_missing(create_if_missing)
@@ -173,28 +219,7 @@ async fn connect_pool_with(cfg: &DatabaseConfig, scope: WriteScope) -> crate::Re
             })
         });
     }
-    let pool = pool_options.connect_with(options).await?;
-    tracing::info!(
-        path = %cfg.path.display(),
-        max_connections = cfg.max_connections,
-        busy_timeout_ms = cfg.busy_timeout_ms,
-        journal_mode = "wal",
-        synchronous = ?cfg.synchronous,
-        "database pool opened"
-    );
-
-    // WAL keeps the page cache and the write-ahead log in sidecar files
-    // next to the database. They hold the same rows as the database
-    // itself, so they get the same mode; SQLite creates them lazily. Like
-    // the preparation above, the stat/chmod loop is blocking work and
-    // stays off the worker thread
-    let path = cfg.path.clone();
-    tokio::task::spawn_blocking(move || restrict_sidecar_permissions(&path))
-        .await
-        .map_err(|err| {
-            crate::Error::Database(format!("the database sidecar securing task failed: {err}"))
-        })??;
-    Ok(pool)
+    pool_options.connect_with(options).await.map_err(Into::into)
 }
 
 /// Ensure the parent directory exists — on every platform — and, on Unix,
@@ -217,119 +242,158 @@ async fn connect_pool_with(cfg: &DatabaseConfig, scope: WriteScope) -> crate::Re
 /// the file itself (`create_if_missing(true)`) and the platform's ACL model
 /// governs.
 fn pre_create_db_file(path: &std::path::Path) -> crate::Result<()> {
-    // A missing parent directory fails `sqlx` on every platform, and
-    // `create_dir_all` is the portable fix; only the mode bookkeeping
-    // around the directory and the file itself is Unix-specific below
-    if let Some(parent) = path.parent().filter(|p| !p.exists()) {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            crate::Error::Database(format!(
-                "failed to create database parent dir for database.path={}: {err}",
-                path.display()
-            ))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            // `create_dir_all` applies the process umask to every directory
-            // it creates, so the mode is set explicitly afterwards. The
-            // directory holds the credentials: nobody else needs to enter
-            // it
-            if let Ok(meta) = std::fs::metadata(parent) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o700);
-                if let Err(err) = std::fs::set_permissions(parent, perms) {
-                    // Warn-only: hard-fail would refuse to start when the
-                    // parent dir exists with ownership outside the fumox
-                    // process (common in /var/lib deployments). Warn makes
-                    // the failure visible without an operational disruption
-                    tracing::warn!(
-                        path = %parent.display(),
-                        mode = 0o700_u32,
-                        error = %err,
-                        "failed to chmod database parent dir to 0700",
-                    );
-                }
-            }
-        }
-    } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            if let Some(parent) = path.parent() {
-                // The directory already exists. If it is group- or
-                // world-readable, the credentials file inside it is one
-                // directory traversal away from anyone on the host, so say
-                // so loudly instead of only tightening the file mode
-                if let Ok(meta) = std::fs::metadata(parent) {
-                    let mode = meta.permissions().mode() & 0o777;
-                    if mode & 0o077 != 0 {
-                        tracing::warn!(
-                            path = %parent.display(),
-                            mode = format!("{mode:04o}"),
-                            "database parent dir is readable by group or others; \
-                             chmod it to 0700 to keep the credentials private"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
+    ensure_database_parent(path)?;
     #[cfg(unix)]
-    {
-        use std::io;
-        use std::os::unix::fs::OpenOptionsExt;
+    refuse_symlinked_path(path)?;
+    #[cfg(unix)]
+    create_database_file_private(path)?;
+    Ok(())
+}
 
-        // A symlink at the database path is refused: the operator asked
-        // for a database, not for whatever the link points at
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(crate::Error::Database(format!(
-                    "database path {} is a symlink; refusing to open it",
-                    path.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(crate::Error::Database(format!(
-                    "failed to stat database file {}: {err}",
-                    path.display()
-                )));
-            }
-        }
+/// Make sure the directory holding the database exists.
+///
+/// A missing parent directory fails `sqlx` on every platform, and
+/// `create_dir_all` is the portable fix. A directory this function creates
+/// is tightened (Unix); a directory that already existed keeps its mode and
+/// is only checked, see [`tighten_created_parent_dir`] and
+/// [`warn_if_parent_readable_by_others`].
+fn ensure_database_parent(path: &std::path::Path) -> crate::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.exists() {
+        #[cfg(unix)]
+        warn_if_parent_readable_by_others(parent);
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent).map_err(|err| {
+        crate::Error::Database(format!(
+            "failed to create database parent dir for database.path={}: {err}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    tighten_created_parent_dir(parent);
+    Ok(())
+}
 
-        // `O_NOFOLLOW` closes the race between the `symlink_metadata` check
-        // above and the open: a symlink swapped in between is rejected by
-        // the kernel instead of being followed
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
+/// Tighten a directory this function just created to `0o700`: it holds the
+/// credentials, and nobody else needs to enter it. The failure is a
+/// warning, not an error — see [`pre_create_db_file`].
+#[cfg(unix)]
+fn tighten_created_parent_dir(parent: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
 
-        match options.open(path) {
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                // Another process won the create race, or the file simply
-                // already existed — its mode is not guaranteed. Restore
-                // 0600 right here, before SQLite opens the file, so the
-                // sidecars it creates at open time inherit the private
-                // mode
-                restrict_file_permissions(path)?;
+    // `create_dir_all` applies the process umask to every directory it
+    // creates, so the mode is set explicitly afterwards
+    if let Ok(meta) = std::fs::metadata(parent) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o700);
+        // The OS only denies chmod when the process lacks the ownership, a
+        // state a test cannot arrange portably; the test-only flag stands
+        // in for the denial (see `SIMULATE_CHMOD_FAIL`)
+        let chmod = {
+            #[cfg(test)]
+            if SIMULATE_CHMOD_FAIL.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated chmod failure",
+                ))
+            } else {
+                std::fs::set_permissions(parent, perms)
             }
-            Err(err) => {
-                return Err(crate::Error::Database(format!(
-                    "failed to create database file at database.path={}: {err}",
-                    path.display()
-                )));
+            #[cfg(not(test))]
+            {
+                std::fs::set_permissions(parent, perms)
             }
+        };
+        if let Err(err) = chmod {
+            // Warn-only: hard-fail would refuse to start when the parent dir
+            // exists with ownership outside the fumox process (common in
+            // /var/lib deployments). Warn makes the failure visible without
+            // an operational disruption
+            tracing::warn!(
+                path = %parent.display(),
+                mode = 0o700_u32,
+                error = %err,
+                "failed to chmod database parent dir to 0700",
+            );
         }
     }
-    Ok(())
+}
+
+/// Report an existing parent directory that is group- or world-readable:
+/// the credentials file inside it is one directory traversal away from
+/// anyone on the host. The mode is left alone, the directory's owner chose
+/// it.
+#[cfg(unix)]
+fn warn_if_parent_readable_by_others(parent: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Ok(meta) = std::fs::metadata(parent) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %parent.display(),
+                mode = format!("{mode:04o}"),
+                "database parent dir is readable by group or others; \
+                 chmod it to 0700 to keep the credentials private"
+            );
+        }
+    }
+}
+
+/// Refuse a symlink at the database path: the `0600` mode would otherwise
+/// land on the symlink's target, a file the operator did not choose.
+#[cfg(unix)]
+fn refuse_symlinked_path(path: &std::path::Path) -> crate::Result<()> {
+    use std::io;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(crate::Error::Database(format!(
+            "database path {} is a symlink; refusing to open it",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(crate::Error::Database(format!(
+            "failed to stat database file {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Create the database file with mode `0o600` atomically (`create_new`), or
+/// restore `0600` right away when it already exists — before SQLite opens
+/// it, so the `-wal`/`-shm` sidecars created at open time inherit the
+/// private mode.
+#[cfg(unix)]
+fn create_database_file_private(path: &std::path::Path) -> crate::Result<()> {
+    use std::io;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // `O_NOFOLLOW` closes the race between the `symlink_metadata` check in
+    // [`refuse_symlinked_path`] and the open: a symlink swapped in between
+    // is rejected by the kernel instead of being followed
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            // Another process won the create race, or the file simply
+            // already existed — its mode is not guaranteed
+            restrict_file_permissions(path)
+        }
+        Err(err) => Err(crate::Error::Database(format!(
+            "failed to create database file at database.path={}: {err}",
+            path.display()
+        ))),
+    }
 }
 
 /// What a checksum mismatch is allowed to do to the boot.
@@ -1140,13 +1204,97 @@ mod connect_pool_tests {
             .unwrap();
         assert_eq!(mode, 2, "FULL is reported as 2 by SQLite, got {mode}");
     }
+
+    /// A path that cannot name a database file fails the boot instead of
+    /// yielding a pool: `connect_pool` must never hand back connections to
+    /// something other than the configured file.
+    #[tokio::test]
+    async fn connect_pool_fails_when_the_path_cannot_name_a_database() {
+        #[cfg(unix)]
+        let _serial = chmod_test_mutex().lock().await;
+        let dir = tempdir_lite::TempDir::new("db-bad-path");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cfg = DatabaseConfig {
+            path: blocker.join("fumox.db"),
+            busy_timeout_ms: 1000,
+            max_connections: 1,
+            synchronous: crate::config::SynchronousMode::Normal,
+            allow_checksum_repair: false,
+        };
+
+        let err = connect_pool(&cfg).await.unwrap_err();
+        assert!(
+            err.to_string().contains("failed to stat database file"),
+            "the path failure must name the database file: {err}"
+        );
+    }
+
+    /// A file that exists at the configured path but is not a SQLite
+    /// database fails the pool open: the mode work above it succeeded, and
+    /// the boot still has to stop rather than hand out connections. The
+    /// driver's own error reaches the caller as it is
+    /// ([`crate::Error::Sqlx`]), so the caller can classify it.
+    #[tokio::test]
+    async fn connect_pool_fails_when_the_file_is_not_a_database() {
+        #[cfg(unix)]
+        let _serial = chmod_test_mutex().lock().await;
+        let (_dir, path) = fresh_db_path("db-not-a-database");
+        std::fs::write(&path, b"this is not a SQLite database file").unwrap();
+        let cfg = DatabaseConfig {
+            path: path.clone(),
+            busy_timeout_ms: 1000,
+            max_connections: 1,
+            synchronous: crate::config::SynchronousMode::Normal,
+            allow_checksum_repair: false,
+        };
+
+        let err = connect_pool(&cfg).await.unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Sqlx(_)),
+            "the driver's error must reach the caller untouched, got: {err:?}"
+        );
+    }
+
+    /// The probe applies the schema before it opens its restricted pool.
+    /// Only contention is worth waiting for, so a schema that cannot be
+    /// applied at all stops the probe with the migration's own reason
+    /// instead of retrying it behind a timeout.
+    #[tokio::test]
+    async fn connect_probe_pool_fails_when_the_schema_cannot_be_applied() {
+        #[cfg(unix)]
+        let _serial = chmod_test_mutex().lock().await;
+        let (_dir, path) = fresh_db_path("db-probe-schema");
+        let cfg = DatabaseConfig {
+            path: path.clone(),
+            busy_timeout_ms: 1000,
+            max_connections: 1,
+            synchronous: crate::config::SynchronousMode::Normal,
+            allow_checksum_repair: false,
+        };
+        let pool = connect_pool(&cfg).await.unwrap();
+        migrate(&pool).await.unwrap();
+        // Store a checksum no migration file has: the migrator refuses it
+        // and the refusal is not contention, so it must not be retried
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE success = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        drop(pool);
+
+        let err = connect_probe_pool(&cfg).await.unwrap_err();
+        assert!(
+            err.to_string().contains("differs from the file"),
+            "the probe must surface the migration failure: {err}"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
 mod unix_db_tests {
     use super::db_test_support::fresh_db_path;
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[tokio::test]
     async fn connect_pool_writes_file_with_mode_0600() {
@@ -1403,6 +1551,204 @@ mod unix_db_tests {
         pre_create_db_file(&path).unwrap();
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    /// The symlink refusal belongs to `pre_create_db_file` itself, before
+    /// SQLite ever sees the path: the `0600` mode would otherwise land on
+    /// the link's target, a file the operator never named.
+    #[test]
+    fn pre_create_db_file_refuses_a_symlinked_path() {
+        let dir = tempdir_lite::TempDir::new("db-pre-create-symlink");
+        let target = dir.path().join("real.db");
+        let link = dir.path().join("link.db");
+        std::fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = pre_create_db_file(&link).unwrap_err();
+        assert!(
+            err.to_string().contains("is a symlink"),
+            "the error must name the reason: {err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link must survive the refusal untouched"
+        );
+    }
+
+    /// A parent directory this function creates holds the credentials, so it
+    /// is tightened to `0700` — `create_dir_all` applies the process umask,
+    /// which leaves it group- and world-readable.
+    #[tokio::test]
+    async fn pre_create_db_file_creates_a_missing_parent_with_mode_0700() {
+        // The parent-dir chmod reads the process-global chmod-fail flag, so
+        // hold the mutex the other chmod tests hold
+        let _serial = chmod_test_mutex().lock().await;
+        let dir = tempdir_lite::TempDir::new("db-pre-create-parent");
+        let path = dir.path().join("a/b/fumox.db");
+
+        pre_create_db_file(&path).unwrap();
+
+        let parent = dir.path().join("a/b");
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "a parent dir created for the credentials file must be 0700, got {mode:04o}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the database file itself must be 0600"
+        );
+    }
+
+    /// A parent directory that already exists keeps its mode — a container
+    /// volume or `/var/lib` owns that mode and failing the startup over it
+    /// would take the service down — but a group- or world-readable one is
+    /// one directory traversal away from the credentials, so it is reported.
+    #[test]
+    fn pre_create_db_file_warns_about_a_permissive_parent_without_failing() {
+        let dir = tempdir_lite::TempDir::new("db-permissive-parent");
+        let parent = dir.path().join("data");
+        std::fs::create_dir(&parent).unwrap();
+        let mut perms = std::fs::metadata(&parent).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&parent, perms).unwrap();
+        let path = parent.join("fumox.db");
+
+        let (make_writer, captured) = crate::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+        let outcome =
+            crate::logging::capture::with_default(subscriber, || pre_create_db_file(&path));
+        assert!(
+            outcome.is_ok(),
+            "a permissive parent must not fail the startup: {outcome:?}"
+        );
+
+        let log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("readable by group or others"),
+            "the permissive parent must be reported at warn: {log}"
+        );
+        assert!(
+            log.contains("0755"),
+            "the log line must carry the mode that was found: {log}"
+        );
+        assert!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777 == 0o755,
+            "an existing parent dir must keep the mode its owner chose"
+        );
+    }
+
+    /// The chmod on a directory this function just created is best effort:
+    /// a hard failure would refuse to start when the parent lives outside
+    /// the process's ownership, so the failure is a warning and the file is
+    /// still created private.
+    #[tokio::test]
+    async fn pre_create_db_file_warns_when_the_parent_chmod_fails() {
+        // The simulated failure is process-global state read inside
+        // `pre_create_db_file`, so hold the mutex every chmod test holds
+        let _serial = chmod_test_mutex().lock().await;
+        let dir = tempdir_lite::TempDir::new("db-parent-chmod-fail");
+        let path = dir.path().join("a/b/fumox.db");
+        SIMULATE_CHMOD_FAIL.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _guard = ChmodFailGuard;
+
+        let (make_writer, captured) = crate::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+        let outcome =
+            crate::logging::capture::with_default(subscriber, || pre_create_db_file(&path));
+        assert!(
+            outcome.is_ok(),
+            "a failed chmod on the parent dir must not fail the startup: {outcome:?}"
+        );
+
+        let log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("failed to chmod database parent dir to 0700"),
+            "the failed chmod must be reported at warn: {log}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the database file must still be created private"
+        );
+    }
+
+    /// A path whose parent is a regular file cannot be statted, and the
+    /// failure has to name the database file instead of surfacing as a
+    /// SQLite error about a file nobody chose.
+    #[test]
+    fn pre_create_db_file_reports_a_path_it_cannot_stat() {
+        let dir = tempdir_lite::TempDir::new("db-under-file");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("fumox.db");
+
+        let err = pre_create_db_file(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to stat database file"),
+            "the error must name the stat failure: {err}"
+        );
+    }
+
+    /// A parent directory that cannot be created — a dangling symlink sits
+    /// where the directory should be — is reported as such, not as a later
+    /// SQLite failure.
+    #[test]
+    fn pre_create_db_file_reports_a_parent_it_cannot_create() {
+        let dir = tempdir_lite::TempDir::new("db-dangling-parent");
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        let path = dangling.join("fumox.db");
+
+        let err = pre_create_db_file(&path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed to create database parent dir"),
+            "the error must name the parent-dir failure: {err}"
+        );
+    }
+
+    /// A database file that cannot be created in an existing directory —
+    /// here because the directory is not writable — is an error: unlike the
+    /// directory's mode, this one the process can and must not work around.
+    #[test]
+    fn pre_create_db_file_reports_a_file_it_cannot_create() {
+        let dir = tempdir_lite::TempDir::new("db-readonly-parent");
+        let parent = dir.path().join("readonly");
+        std::fs::create_dir(&parent).unwrap();
+        // root ignores the directory's write permission, so the failure
+        // this test pins cannot be arranged there
+        if std::fs::metadata(&parent).unwrap().uid() == 0 {
+            return;
+        }
+        let mut perms = std::fs::metadata(&parent).unwrap().permissions();
+        perms.set_mode(0o500);
+        std::fs::set_permissions(&parent, perms).unwrap();
+        let path = parent.join("fumox.db");
+
+        let err = pre_create_db_file(&path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed to create database file at database.path="),
+            "the error must name the create failure: {err}"
+        );
+
+        // Give the write bit back so the scoped tempdir can remove the tree
+        let mut perms = std::fs::metadata(&parent).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&parent, perms).unwrap();
     }
 
     #[tokio::test]

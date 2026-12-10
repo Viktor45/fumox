@@ -1236,4 +1236,184 @@ mod tests {
         let doc: Value = serde_norway::from_str(&yaml).expect("clash YAML");
         assert!(doc["proxies"].as_sequence().expect("proxies").is_empty());
     }
+
+    /// vmess JSON spells the header obfuscation `net: http` with no `type`;
+    /// only the Xray URI spelling adds `headerType`. The vmess form must stay
+    /// `http` and keep its `http-opts` instead of sliding into the h2 arm.
+    #[test]
+    fn raw_vmess_net_http_without_header_type_maps_to_http() {
+        let json = r#"{"v":"2","ps":"n","add":"h.example.com","port":"443","id":"uuid-4","aid":"0","scy":"auto","net":"http","path":"/hp","host":"hp.example.com"}"#;
+        let line = format!("vmess://{}", b64(json.as_bytes()));
+        let v = entry_to_clash(&parse(&line)).unwrap();
+        assert_eq!(v.str_field("network"), Some("http"));
+        let http = v.field("http-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            http.get(Value::from("path"))
+                .and_then(Value::as_sequence)
+                .unwrap()[0]
+                .as_str(),
+            Some("/hp")
+        );
+    }
+
+    /// The mirror case on a non-vmess scheme: `type=http` alone is h2, but
+    /// with `headerType=http` the same network is the header obfuscation.
+    #[test]
+    fn raw_vless_http_with_header_type_stays_http() {
+        let line = "vless://uuid-9@h.example.com:443?security=tls&type=http&headerType=http&path=%2Fhp&host=hp.example.com#Name";
+        let e = parse(line);
+        let v = entry_to_clash(&e).unwrap();
+        assert_eq!(v.str_field("network"), Some("http"));
+        let http = v.field("http-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            http.get(Value::from("path"))
+                .and_then(Value::as_sequence)
+                .unwrap()[0]
+                .as_str(),
+            Some("/hp")
+        );
+    }
+
+    /// The early return skips only a wholly empty block: a h2 entry carrying
+    /// a single field still gets `h2-opts`.
+    #[test]
+    fn h2_opts_survive_a_single_sided_field() {
+        let path_only = entry(Scheme::Vless, "uuid-5", &[("type", "h2"), ("path", "/h2p")]);
+        let v = entry_to_clash(&path_only).unwrap();
+        let h2 = v.field("h2-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            h2.get(Value::from("path")).and_then(Value::as_str),
+            Some("/h2p")
+        );
+        assert!(h2.get(Value::from("host")).is_none());
+
+        let host_only = entry(
+            Scheme::Vless,
+            "uuid-5",
+            &[("type", "h2"), ("host", "h2.example.com")],
+        );
+        let v = entry_to_clash(&host_only).unwrap();
+        let h2 = v.field("h2-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            h2.get(Value::from("host"))
+                .and_then(Value::as_sequence)
+                .unwrap()[0]
+                .as_str(),
+            Some("h2.example.com")
+        );
+        assert!(h2.get(Value::from("path")).is_none());
+    }
+
+    /// The same single-sided rule for the `http-opts` block.
+    #[test]
+    fn http_opts_survive_a_single_sided_field() {
+        let path_only = entry(
+            Scheme::Vless,
+            "uuid-6",
+            &[("type", "tcp"), ("headerType", "http"), ("path", "/hp")],
+        );
+        let v = entry_to_clash(&path_only).unwrap();
+        let http = v.field("http-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            http.get(Value::from("path"))
+                .and_then(Value::as_sequence)
+                .unwrap()[0]
+                .as_str(),
+            Some("/hp")
+        );
+        assert!(http.get(Value::from("headers")).is_none());
+
+        let host_only = entry(
+            Scheme::Vless,
+            "uuid-6",
+            &[
+                ("type", "tcp"),
+                ("headerType", "http"),
+                ("host", "hp.example.com"),
+            ],
+        );
+        let v = entry_to_clash(&host_only).unwrap();
+        let http = v.field("http-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            http.get(Value::from("headers"))
+                .and_then(|h| h.get(Value::from("Host")))
+                .and_then(Value::as_sequence)
+                .unwrap()[0]
+                .as_str(),
+            Some("hp.example.com")
+        );
+        assert!(http.get(Value::from("path")).is_none());
+    }
+
+    /// A mode or a host on its own is enough for `obfs-opts`: an absent mode
+    /// renders as `off`, so the host stays unambiguous.
+    #[test]
+    fn snell_obfs_opts_survive_a_single_sided_field() {
+        let obfs_only = entry(Scheme::Snell, "psk", &[("obfs", "http")]);
+        let v = entry_to_clash(&obfs_only).unwrap();
+        let opts = v.field("obfs-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            opts.get(Value::from("mode")).and_then(Value::as_str),
+            Some("http")
+        );
+        assert!(opts.get(Value::from("host")).is_none());
+
+        let host_only = entry(Scheme::Snell, "psk", &[("obfs-host", "o.example.com")]);
+        let v = entry_to_clash(&host_only).unwrap();
+        let opts = v.field("obfs-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            opts.get(Value::from("mode")).and_then(Value::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            opts.get(Value::from("host")).and_then(Value::as_str),
+            Some("o.example.com")
+        );
+    }
+
+    /// vmess JSON keeps the gRPC service name in `path`; an entry without
+    /// `serviceName` must fall back to it instead of losing the name.
+    #[test]
+    fn raw_vmess_grpc_path_is_the_service_name_fallback() {
+        let json = r#"{"v":"2","ps":"n","add":"h.example.com","port":"443","id":"uuid-7","aid":"0","scy":"auto","net":"grpc","path":"/svc"}"#;
+        let line = format!("vmess://{}", b64(json.as_bytes()));
+        let v = entry_to_clash(&parse(&line)).unwrap();
+        assert_eq!(v.str_field("network"), Some("grpc"));
+        let grpc = v.field("grpc-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            grpc.get(Value::from("grpc-service-name"))
+                .and_then(Value::as_str),
+            Some("/svc")
+        );
+    }
+
+    /// The v2ray-plugin arm renames the bare `skipverify` flag to mihomo's
+    /// `skip-cert-verify`; the pass-through arm would keep the raw spelling.
+    #[test]
+    fn v2ray_plugin_skipverify_maps_to_skip_cert_verify() {
+        let e = entry(
+            Scheme::Ss,
+            "aes-256-gcm:secret",
+            &[("plugin", "v2ray-plugin;skipverify")],
+        );
+        let v = entry_to_clash(&e).unwrap();
+        assert_eq!(v.str_field("plugin"), Some("v2ray-plugin"));
+        let opts = v.field("plugin-opts").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            opts.get(Value::from("skip-cert-verify"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(opts.get(Value::from("skipverify")).is_none());
+    }
+
+    /// A ws entry with neither path nor host is complete as it stands: an
+    /// empty `ws-opts: {}` block is not written.
+    #[test]
+    fn bare_ws_entry_has_no_ws_opts_block() {
+        let e = entry(Scheme::Vless, "uuid-8", &[("type", "ws")]);
+        let v = entry_to_clash(&e).unwrap();
+        assert_eq!(v.str_field("network"), Some("ws"));
+        assert!(v.field("ws-opts").is_none());
+    }
 }

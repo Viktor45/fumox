@@ -109,6 +109,30 @@ mod tests {
         assert!(!verify("other", "supersecret"));
     }
 
+    /// A stored value is a hash only with the whole digest: both the length
+    /// and the alphabet are required, so the prefix alone decides nothing.
+    /// A short or over-long hex tail, or a full-length tail outside the hex
+    /// alphabet, is a legacy plain-text token.
+    #[test]
+    fn a_prefixed_value_is_a_hash_only_with_a_full_hex_digest() {
+        assert!(is_hashed(&hash("x")));
+        assert!(!is_hashed("sha256$abc"));
+        assert!(!is_hashed(PREFIX));
+        assert!(!is_hashed(&format!("{PREFIX}{}0", "a".repeat(HEX_LEN))));
+        assert!(!is_hashed(&format!("{PREFIX}{}", "g".repeat(HEX_LEN))));
+    }
+
+    /// A prefixed value that is not a hash is plain text: [`stored`] hashes
+    /// it rather than writing it back unchanged, and [`verify`] compares it
+    /// as presented.
+    #[test]
+    fn a_prefixed_value_that_is_not_a_hash_is_hashed_again() {
+        let value = "sha256$abc";
+        assert_eq!(stored(Some(value.into())), Some(hash(value)));
+        assert!(verify(value, value));
+        assert!(!verify("other", value));
+    }
+
     /// The comparison is over two fixed-length values and leaks nothing
     /// about the token's length.
     #[test]

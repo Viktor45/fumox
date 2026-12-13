@@ -761,78 +761,71 @@ fn translate_skip_cert_verify(
 /// Structured YAML blocks flattened onto the URI scalar pairs.
 fn flatten_block(key: &str, value: &str, out: &mut Vec<Param>) -> bool {
     match key {
-        "ws-opts" => flatten_ws_opts(value, out),
+        "ws-opts" | "http-opts" => flatten_path_headers_opts(value, out),
         "ws-headers" => flatten_host_header(value, out),
         "reality-opts" => flatten_reality_opts(value, out),
         "grpc-opts" => flatten_grpc_opts(value, out),
         "h2-opts" => flatten_h2_opts(value, out),
-        "http-opts" => flatten_http_opts(value, out),
         "obfs-opts" => flatten_obfs_opts(value, out),
         _ => return false,
     }
     true
 }
 
-fn flatten_host_header(value: &str, out: &mut Vec<Param>) {
-    if let Some(map) = yaml_mapping(value) {
-        push_opt(out, "host", block_string(&map, "host"));
+/// Copy the first present spelling of each `(param, keys)` entry out of a
+/// structured block; both mihomo spellings (`kebab-case`, `camelCase`) are
+/// tried in order.
+fn flatten_fields(value: &str, out: &mut Vec<Param>, fields: &[(&str, &[&str])]) {
+    let Some(map) = yaml_mapping(value) else {
+        return;
+    };
+    for (param, keys) in fields {
+        push_opt(
+            out,
+            param,
+            keys.iter().find_map(|key| block_string(&map, key)),
+        );
     }
+}
+
+fn flatten_host_header(value: &str, out: &mut Vec<Param>) {
+    flatten_fields(value, out, &[("host", &["host"])]);
 }
 
 fn flatten_reality_opts(value: &str, out: &mut Vec<Param>) {
-    if let Some(map) = yaml_mapping(value) {
-        push_opt(
-            out,
-            "pbk",
-            block_string(&map, "public-key").or_else(|| block_string(&map, "public_key")),
-        );
-        push_opt(
-            out,
-            "sid",
-            block_string(&map, "short-id").or_else(|| block_string(&map, "short_id")),
-        );
-    }
+    flatten_fields(
+        value,
+        out,
+        &[
+            ("pbk", &["public-key", "public_key"]),
+            ("sid", &["short-id", "short_id"]),
+        ],
+    );
 }
 
 fn flatten_grpc_opts(value: &str, out: &mut Vec<Param>) {
-    if let Some(map) = yaml_mapping(value) {
-        push_opt(
-            out,
-            "servicename",
-            block_string(&map, "grpc-service-name").or_else(|| block_string(&map, "serviceName")),
-        );
-    }
+    flatten_fields(
+        value,
+        out,
+        &[("servicename", &["grpc-service-name", "serviceName"])],
+    );
 }
 
 fn flatten_h2_opts(value: &str, out: &mut Vec<Param>) {
-    if let Some(map) = yaml_mapping(value) {
-        push_opt(out, "host", block_string(&map, "host"));
-        push_opt(out, "path", block_string(&map, "path"));
-    }
-}
-
-fn flatten_http_opts(value: &str, out: &mut Vec<Param>) {
-    if let Some(map) = yaml_mapping(value) {
-        push_opt(out, "path", block_string(&map, "path"));
-        if let Some(headers) = block_value(&map, "headers").and_then(|v| v.as_mapping()) {
-            push_opt(out, "host", block_string(headers, "host"));
-        }
-    }
+    flatten_fields(value, out, &[("host", &["host"]), ("path", &["path"])]);
 }
 
 /// Snell spells its obfuscation as a nested block; the URI form is the flat
 /// `obfs` / `obfs-host` pair.
 fn flatten_obfs_opts(value: &str, out: &mut Vec<Param>) {
-    if let Some(map) = yaml_mapping(value) {
-        push_opt(out, "obfs", block_string(&map, "mode"));
-        push_opt(out, "obfs-host", block_string(&map, "host"));
-    }
+    flatten_fields(value, out, &[("obfs", &["mode"]), ("obfs-host", &["host"])]);
 }
 
-/// `ws-opts: {path: /ws, headers: {Host: h}}` → URI `path` + `host`.
-/// The remaining mihomo knobs (`max-early-data`, `early-data-header-name`)
-/// have no URI spelling and are dropped rather than emitted as YAML text.
-fn flatten_ws_opts(value: &str, out: &mut Vec<Param>) {
+/// `ws-opts`/`http-opts`: `{path: /ws, headers: {Host: h}}` → URI `path` +
+/// `host`. The remaining mihomo knobs (`max-early-data`,
+/// `early-data-header-name`) have no URI spelling and are dropped rather
+/// than emitted as YAML text.
+fn flatten_path_headers_opts(value: &str, out: &mut Vec<Param>) {
     let Some(map) = yaml_mapping(value) else {
         return;
     };
@@ -1153,44 +1146,50 @@ fn parse_uri_list(text: &str, format: InputFormat) -> crate::Result<ParsedSubscr
     Ok(result)
 }
 
-fn parse_clash_payload(text: &str) -> crate::Result<ParsedSubscription> {
-    let clash_result = clash::parse_payload(text).map_err(crate::Error::Parse)?;
-    let skipped = clash_result.unsupported + clash_result.invalid + clash_result.skipped;
+/// Turn one dialect's payload result into a subscription: name the skipped
+/// components once per payload, then keep only their aggregate. The
+/// aggregate alone hides which part of the feed was dropped.
+fn payload_subscription<T>(
+    result: Result<T, String>,
+    dialect: &str,
+    format: InputFormat,
+    unpack: impl FnOnce(T) -> (Vec<ProxyEntry>, usize, usize, usize),
+) -> crate::Result<ParsedSubscription> {
+    let parsed = result.map_err(crate::Error::Parse)?;
+    let (entries, unsupported, invalid, dropped) = unpack(parsed);
+    let skipped = unsupported + invalid + dropped;
     if skipped > 0 {
-        // The aggregate hides the components; name them once per payload
         tracing::warn!(
-            unsupported = clash_result.unsupported,
-            invalid = clash_result.invalid,
-            skipped = clash_result.skipped,
-            "clash payload: items produced no entry"
+            unsupported,
+            invalid,
+            skipped = dropped,
+            "{dialect} payload: items produced no entry"
         );
     }
     Ok(ParsedSubscription {
-        entries: clash_result.entries,
+        entries,
         skipped,
-        format: InputFormat::ClashYaml,
+        format,
         ..Default::default()
     })
 }
 
+fn parse_clash_payload(text: &str) -> crate::Result<ParsedSubscription> {
+    payload_subscription(
+        clash::parse_payload(text),
+        "clash",
+        InputFormat::ClashYaml,
+        |r| (r.entries, r.unsupported, r.invalid, r.skipped),
+    )
+}
+
 fn parse_singbox_payload(text: &str) -> crate::Result<ParsedSubscription> {
-    let result = singbox::parse_payload(text).map_err(crate::Error::Parse)?;
-    let skipped = result.unsupported + result.invalid + result.skipped;
-    if skipped > 0 {
-        // The aggregate hides the components; name them once per payload
-        tracing::warn!(
-            unsupported = result.unsupported,
-            invalid = result.invalid,
-            skipped = result.skipped,
-            "sing-box payload: items produced no entry"
-        );
-    }
-    Ok(ParsedSubscription {
-        entries: result.entries,
-        skipped,
-        format: InputFormat::SingBoxJson,
-        ..Default::default()
-    })
+    payload_subscription(
+        singbox::parse_payload(text),
+        "sing-box",
+        InputFormat::SingBoxJson,
+        |r| (r.entries, r.unsupported, r.invalid, r.skipped),
+    )
 }
 
 #[cfg(test)]
@@ -1462,6 +1461,20 @@ mod tests {
         assert_eq!(back.param("obfs"), Some("http"));
         assert_eq!(back.param("obfs-host"), Some("bing.com"));
         assert_eq!(back.param("version"), Some("4"));
+    }
+
+    /// The camelCase spelling mihomo's editor writes is accepted after the
+    /// kebab-case one.
+    #[test]
+    fn clash_grpc_opts_accepts_the_camel_case_key() {
+        let yaml = concat!(
+            "proxies:\n",
+            "  - {name: g, type: vless, server: h.example.com, port: 443, uuid: u, ",
+            "network: grpc, grpc-opts: {serviceName: svc-1}}\n",
+        );
+        let line = serialize(&clash_entries(yaml)[0]);
+        assert!(line.contains("servicename=svc-1"), "{line}");
+        assert!(!line.contains("grpc-opts"), "{line}");
     }
 
     /// A falsy toggle is indistinguishable from no toggle: nothing is

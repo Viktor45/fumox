@@ -65,7 +65,13 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse()).await
+}
+
+/// The entry point behind the `#[tokio::main]` wrapper: the runtime and
+/// the CLI are `main`'s, the three paths that follow are here. The probe
+/// and the config print return early, exactly as they did from `main`.
+async fn run(cli: Cli) -> anyhow::Result<()> {
     let Some(loaded) =
         fumox_core::bootstrap::load_or_print(cli.config.as_deref(), cli.print_config)?
     else {
@@ -80,31 +86,21 @@ async fn main() -> anyhow::Result<()> {
         return run_health_check(config.server.bind).await;
     }
 
-    fumox_core::logging::init_tracing(config.log.server);
-    log_admin_posture_warnings(&config);
-    for warning in startup_warnings(&config) {
-        tracing::warn!("{warning}");
-    }
+    run_server(config, loaded.path).await
+}
 
-    fumox_core::bootstrap::report_config_file(&loaded.path);
-    cleanup_config_tmp_leftovers(&loaded.path);
-    fumox_core::bootstrap::report_database(&config);
+/// The normal startup, once the configuration is loaded: report it, open
+/// and migrate the database, run the legacy upgrades, spawn the scheduler
+/// and the geo download, build both listeners and serve them.
+async fn run_server(
+    config: fumox_core::AppConfig,
+    config_path: fumox_core::config::ResolvedConfigPath,
+) -> anyhow::Result<()> {
+    announce_startup(&config);
+    report_startup(&config_path, &config);
 
-    let pool = fumox_core::db::connect_pool(&config.database).await?;
-    fumox_core::db::migrate_with(
-        &pool,
-        fumox_core::db::ChecksumRepair::from_config(config.database.allow_checksum_repair),
-    )
-    .await?;
-
-    // The capability token for the public «all alive» export link is
-    // generated on first startup and persists in `meta`, so the link is
-    // stable across restarts until rotated from the admin panel. Kept in
-    // process memory too, so the public endpoint does not read the
-    // database per request; the panel and the listener share the
-    // instance, so a rotation reaches both
-    let export_token = alive_export::TokenCache::new();
-    export_token.current(&pool).await?;
+    let pool = open_database(&config).await?;
+    let export_token = prepare_alive_export(&pool).await?;
     run_legacy_data_upgrades(&pool).await?;
 
     let geo_download = spawn_geo_download(&config);
@@ -144,8 +140,8 @@ async fn main() -> anyhow::Result<()> {
     // Admin listener: a separate loopback interface. With an empty token
     // or enabled=false the panel is inert, the listener still binds and
     // answers 404 to everything
-    let admin_router = if config.admin.is_active() {
-        let admin_state = admin::AdminState::new(
+    let admin_router = build_admin_router(&config, || {
+        admin::AdminState::new(
             pool.clone(),
             caches.clone(),
             geo.clone(),
@@ -154,15 +150,10 @@ async fn main() -> anyhow::Result<()> {
             events.clone(),
             fetcher.clone(),
             config.clone(),
-            loaded.path.clone(),
+            config_path.clone(),
             export_token.clone(),
-        );
-        tracing::info!(bind = %config.admin.bind, "admin panel listening");
-        admin::router(admin_state)
-    } else {
-        tracing::info!("admin panel disabled (empty token or enabled=false)");
-        axum::Router::new()
-    };
+        )
+    });
 
     // Every exit behind the startup needs the whole scheduler run at once:
     // the refresh channel's sender, the loop's task handle and the shared
@@ -182,8 +173,67 @@ async fn main() -> anyhow::Result<()> {
         admin_router,
         scheduler_run,
     )
+    .await
+}
+
+/// Install tracing at the configured level and say the startup posture
+/// warnings: the admin panel's security footing, a host gate and trusted
+/// proxies without a declared header.
+fn announce_startup(config: &fumox_core::AppConfig) {
+    fumox_core::logging::init_tracing(config.log.server);
+    log_admin_posture_warnings(config);
+    for warning in startup_warnings(config) {
+        tracing::warn!("{warning}");
+    }
+}
+
+/// The config file and database reports, with the config-writer cleanup
+/// that sits between them.
+fn report_startup(path: &fumox_core::config::ResolvedConfigPath, config: &fumox_core::AppConfig) {
+    fumox_core::bootstrap::report_config_file(path);
+    cleanup_config_tmp_leftovers(path);
+    fumox_core::bootstrap::report_database(config);
+}
+
+/// Open the database and bring the schema current.
+async fn open_database(config: &fumox_core::AppConfig) -> anyhow::Result<fumox_core::db::DbPool> {
+    let pool = fumox_core::db::connect_pool(&config.database).await?;
+    fumox_core::db::migrate_with(
+        &pool,
+        fumox_core::db::ChecksumRepair::from_config(config.database.allow_checksum_repair),
+    )
     .await?;
-    Ok(())
+    Ok(pool)
+}
+
+/// The capability token for the public «all alive» export link is
+/// generated on first startup and persists in `meta`, so the link is
+/// stable across restarts until rotated from the admin panel. Kept in
+/// process memory too, so the public endpoint does not read the
+/// database per request; the panel and the listener share the
+/// instance, so a rotation reaches both
+async fn prepare_alive_export(
+    pool: &fumox_core::db::DbPool,
+) -> anyhow::Result<alive_export::TokenCache> {
+    let export_token = alive_export::TokenCache::new();
+    export_token.current(pool).await?;
+    Ok(export_token)
+}
+
+/// The admin router with the panel state built for an active panel, an
+/// empty router (404 to everything) otherwise. `make_state` keeps the
+/// heavy state construction on the active path only.
+fn build_admin_router(
+    config: &fumox_core::AppConfig,
+    make_state: impl FnOnce() -> admin::AdminState,
+) -> axum::Router {
+    if config.admin.is_active() {
+        tracing::info!(bind = %config.admin.bind, "admin panel listening");
+        admin::router(make_state())
+    } else {
+        tracing::info!("admin panel disabled (empty token or enabled=false)");
+        axum::Router::new()
+    }
 }
 
 /// The scheduler run the process is driving, owned as one unit because
@@ -1110,6 +1160,186 @@ mod tests {
         let warnings = startup_warnings(&config);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[1].contains("public.example.com"), "{warnings:?}");
+    }
+
+    /// A temporary directory of its own for one entry-point test, so the
+    /// config, the database and the log leftovers cannot meet another
+    /// test's files.
+    fn main_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fumox-main-{name}-{}",
+            fumox_core::models::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A port nothing listens on right now: released immediately, the
+    /// bind under test takes it. The window is small and a clash only
+    /// fails one test.
+    fn free_local_port() -> u16 {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// A config for the entry-point tests: the given binds and database,
+    /// with geo off so no download and no startup budget get in the way.
+    fn write_main_test_config(
+        dir: &Path,
+        public: SocketAddr,
+        admin: SocketAddr,
+        token: &str,
+    ) -> PathBuf {
+        let path = dir.join("app.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nbind = \"{public}\"\n[admin]\nbind = \"{admin}\"\n\
+                 token = \"{token}\"\n[database]\npath = \"{}\"\n[geo]\nenabled = false\n",
+                dir.join("test.db").display()
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn cli(path: &Path, health_check: bool, print_config: bool) -> Cli {
+        Cli {
+            config: Some(path.to_path_buf()),
+            health_check,
+            print_config,
+        }
+    }
+
+    fn send_sigint() {
+        let status = std::process::Command::new("kill")
+            .arg("-INT")
+            .arg(std::process::id().to_string())
+            .status()
+            .expect("kill must run");
+        assert!(status.success(), "kill -INT must reach this process");
+    }
+
+    /// `--print-config` is the whole run: the resolved document is
+    /// printed and neither a subscriber nor a database is opened.
+    #[tokio::test]
+    async fn main_prints_the_config_and_returns() {
+        let dir = main_test_dir("print");
+        let path = write_main_test_config(
+            &dir,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, free_local_port())),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, free_local_port())),
+            "",
+        );
+
+        assert!(run(cli(&path, false, true)).await.is_ok());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An explicitly named config that does not exist is a startup error,
+    /// not a fallback to the defaults.
+    #[tokio::test]
+    async fn main_reports_a_missing_config_file() {
+        let dir = main_test_dir("missing");
+        let error = run(cli(&dir.join("absent.toml"), false, false))
+            .await
+            .expect_err("a missing --config must fail");
+        assert!(error.to_string().contains("not found"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The probe path: a listener that answers 200 on the configured bind
+    /// is a healthy server and the run returns Ok (exit 0).
+    #[tokio::test]
+    async fn main_health_check_succeeds_against_a_live_listener() {
+        let dir = main_test_dir("health");
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = write_main_test_config(
+            &dir,
+            addr,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, free_local_port())),
+            "",
+        );
+        let app = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        assert!(
+            run(cli(&path, true, false)).await.is_ok(),
+            "a 200 must pass the probe"
+        );
+
+        server.abort();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A panel without a token is inert: the empty router has no admin
+    /// routes, so even `/admin/login` answers 404, and the heavy panel
+    /// state is never built.
+    #[tokio::test]
+    async fn main_builds_an_empty_router_when_the_panel_is_inactive() {
+        use tower::ServiceExt;
+
+        let mut config = fumox_core::AppConfig::default();
+        config.admin.token = String::new();
+        let router = build_admin_router(&config, || unreachable!("no state for an inactive panel"));
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/admin/login")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    /// The serve path end to end: both listeners come up, an active panel
+    /// serves its login page, and SIGINT takes the drain and returns Ok.
+    /// The only test that installs the process-global tracing subscriber.
+    #[tokio::test]
+    async fn main_serves_both_listeners_and_stops_on_sigint() {
+        let dir = main_test_dir("serve");
+        let public = SocketAddr::from((Ipv4Addr::LOCALHOST, free_local_port()));
+        let admin = SocketAddr::from((Ipv4Addr::LOCALHOST, free_local_port()));
+        let path = write_main_test_config(&dir, public, admin, "a-real-token");
+
+        let task = tokio::spawn(run(cli(&path, false, false)));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while probe_healthz(public).await.is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the public listener did not come up"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let login = reqwest::Client::new()
+            .get(format!("http://{admin}/admin/login"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(login, reqwest::StatusCode::OK, "the panel must serve");
+
+        send_sigint();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the shutdown must return")
+            .expect("the run task must not panic");
+        assert!(outcome.is_ok(), "a shutdown is a clean exit: {outcome:?}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Trusted proxies without a declaration are a silent

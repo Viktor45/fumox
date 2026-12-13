@@ -247,6 +247,37 @@ async fn read_body_capped(response: reqwest::Response, what: &str) -> Result<Str
     String::from_utf8(body).map_err(|e| format!("{what} body is not UTF-8: {e}"))
 }
 
+/// Turn a `GET /listeners` reply body into the reported listeners.
+///
+/// Pure: the caller has already read the body under the cap, so this only
+/// has to turn it into the list. An unparseable reply is an error, never
+/// an empty list: silently skipping measurements would hide a broken
+/// kernel.
+fn parse_listeners(body: &str) -> Result<Vec<MeowListener>, String> {
+    let raw: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("bad /listeners payload: {e}"))?;
+    let items = raw
+        .as_array()
+        .ok_or_else(|| "bad /listeners payload: not an array".to_string())?;
+    let mut listeners = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            return Err("bad /listeners payload: entry without a name".to_string());
+        };
+        let Some(port) = item.get("port").and_then(|v| v.as_u64()) else {
+            return Err(format!("bad /listeners payload: no port for '{name}'"));
+        };
+        let Ok(port) = u16::try_from(port) else {
+            return Err(format!("bad /listeners payload: port {port} for '{name}'"));
+        };
+        listeners.push(MeowListener {
+            name: name.to_string(),
+            port,
+        });
+    }
+    Ok(listeners)
+}
+
 impl MeowClient {
     /// Build the client for the configured controller.
     ///
@@ -531,28 +562,7 @@ impl MeowClient {
             return Err(format!("GET /listeners returned {}", response.status()));
         }
         let body = read_body_capped(response, "GET /listeners").await?;
-        let raw: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| format!("bad /listeners payload: {e}"))?;
-        let items = raw
-            .as_array()
-            .ok_or_else(|| "bad /listeners payload: not an array".to_string())?;
-        let mut listeners = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                return Err("bad /listeners payload: entry without a name".to_string());
-            };
-            let Some(port) = item.get("port").and_then(|v| v.as_u64()) else {
-                return Err(format!("bad /listeners payload: no port for '{name}'"));
-            };
-            let Ok(port) = u16::try_from(port) else {
-                return Err(format!("bad /listeners payload: port {port} for '{name}'"));
-            };
-            listeners.push(MeowListener {
-                name: name.to_string(),
-                port,
-            });
-        }
-        Ok(listeners)
+        parse_listeners(&body)
     }
 
     /// `GET /proxies/{name}/delay`, run one real tunnel check.
@@ -1679,5 +1689,137 @@ mod tests {
         let client = memory_client(&addr);
         let error = client.memory().await.expect_err("an oversized frame");
         assert!(error.contains("exceeds the read cap"), "{error}");
+    }
+
+    /// The `/listeners` reply is a list of name/port pairs: the kernel
+    /// binds the ports at startup, so they are only learnable here, and
+    /// the batch has to render them into its IN-PORT rules.
+    #[test]
+    fn listeners_payload_yields_name_and_port_pairs() {
+        let listeners = parse_listeners(
+            r#"[{"name":"fumox-measure-0","port":34567},{"name":"mixed","port":7890}]"#,
+        )
+        .expect("a well-formed reply");
+        assert_eq!(
+            listeners,
+            vec![
+                MeowListener {
+                    name: "fumox-measure-0".into(),
+                    port: 34567,
+                },
+                MeowListener {
+                    name: "mixed".into(),
+                    port: 7890,
+                },
+            ]
+        );
+    }
+
+    /// An empty reply is a valid list: a kernel with no listeners has
+    /// nothing to report, which is not a parse error.
+    #[test]
+    fn an_empty_listeners_payload_is_an_empty_list() {
+        assert!(parse_listeners("[]").expect("an empty list").is_empty());
+    }
+
+    /// Every malformed shape names what is wrong, so the operator can tell
+    /// a broken kernel from a transport problem.
+    #[test]
+    fn a_broken_listeners_payload_names_what_is_wrong() {
+        for (body, expected) in [
+            ("not json", "bad /listeners payload"),
+            ("{}", "not an array"),
+            (r#"[{"port":1}]"#, "entry without a name"),
+            (r#"[{"name":"a"}]"#, "no port for 'a'"),
+            (r#"[{"name":"a","port":-1}]"#, "no port for 'a'"),
+            (r#"[{"name":"a","port":70000}]"#, "port 70000 for 'a'"),
+        ] {
+            let error = parse_listeners(body).expect_err(body);
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+    }
+
+    /// `GET /listeners` is read from the controller and parsed: this is
+    /// the only place the probe learns the resolved measurement ports.
+    #[tokio::test]
+    async fn listeners_are_read_from_the_controller() {
+        let app = Router::new().route(
+            "/listeners",
+            get(|| async {
+                Json(serde_json::json!([
+                    {"name": "fumox-measure-0", "port": 41001},
+                    {"name": "socks", "port": 41002},
+                ]))
+            }),
+        );
+        let addr = spawn_mock(app).await;
+        let client = MeowClient::new(&meow_config(&addr, "")).unwrap();
+
+        let listeners = client.listeners().await.expect("the listeners");
+        assert_eq!(
+            listeners,
+            vec![
+                MeowListener {
+                    name: "fumox-measure-0".into(),
+                    port: 41001,
+                },
+                MeowListener {
+                    name: "socks".into(),
+                    port: 41002,
+                },
+            ]
+        );
+    }
+
+    /// A controller that refuses `/listeners` is an error, never an empty
+    /// list: silently skipping measurements would hide a broken kernel.
+    #[tokio::test]
+    async fn a_refused_listeners_request_is_an_error() {
+        let app = Router::new().route(
+            "/listeners",
+            get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        );
+        let addr = spawn_mock(app).await;
+        let client = MeowClient::new(&meow_config(&addr, "")).unwrap();
+
+        let error = client.listeners().await.expect_err("a 500 is an error");
+        assert!(error.contains("GET /listeners returned 500"), "{error}");
+    }
+
+    /// An unreadable `/listeners` body is an error as well.
+    #[tokio::test]
+    async fn a_malformed_listeners_body_is_an_error() {
+        let app = Router::new().route("/listeners", get(|| async { "{}" }));
+        let addr = spawn_mock(app).await;
+        let client = MeowClient::new(&meow_config(&addr, "")).unwrap();
+
+        let error = client.listeners().await.expect_err("{} is not a list");
+        assert!(error.contains("not an array"), "{error}");
+    }
+
+    /// A body over the shared read cap is rejected before it is parsed.
+    #[tokio::test]
+    async fn an_oversized_listeners_body_is_rejected() {
+        let app = Router::new().route("/listeners", get(|| async { "x".repeat(200_000) }));
+        let addr = spawn_mock(app).await;
+        let client = MeowClient::new(&meow_config(&addr, "")).unwrap();
+
+        let error = client
+            .listeners()
+            .await
+            .expect_err("an oversized body must be rejected");
+        assert!(error.contains("exceeds the"), "{error}");
+    }
+
+    /// A controller that is not there is a transport error, not an empty
+    /// listener list.
+    #[tokio::test]
+    async fn an_unreachable_controller_fails_listeners() {
+        let client = MeowClient::new(&meow_config("127.0.0.1:1", "")).unwrap();
+        let error = client
+            .listeners()
+            .await
+            .expect_err("nothing listens on port 1");
+        assert!(error.contains("unreachable"), "{error}");
     }
 }

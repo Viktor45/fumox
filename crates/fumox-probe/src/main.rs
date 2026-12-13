@@ -2186,93 +2186,84 @@ async fn perform_tunnel_check(
     }
 }
 
-/// The measurement of one delay-verified tunnel: the trace fetch
-/// first, then the speed download, both through the row's pinned
-/// listener. Both are diagnostics (owner decision, 2026-11-21: the speed
-/// is a metric, never a verdict): a failed attempt journals its reason and
-/// leaves the previous facts, the status machine and the fail budget
-/// untouched. A failed trace skips the download for this cycle — a tunnel
-/// that cannot carry a few hundred bytes will not carry the payload
-/// either, and the row keeps its stale `speed_at` for the next batch.
-async fn measure_speed_and_trace(ctx: &Context, id: i64, port: u16, budget: CycleBudget) {
-    let meow_cfg = &ctx.config.meow;
-    let network_cfg = &ctx.config.network;
-    let Some(proxy_addr) = speed::listener_addr(&meow_cfg.api_addr, port) else {
+/// The failure text of a trace or speed attempt: the attempt's own reason
+/// or the fallback when it carries none, always sanitized. Pure so the
+/// fallback choice and the escaping are testable without the network.
+fn attempt_error(error: Option<String>, fallback: &str) -> String {
+    sanitize_reason(&error.unwrap_or_else(|| fallback.to_string()))
+}
+
+/// The download ceiling, clamped to the never-below-one-second contract a
+/// zeroed config field would otherwise break.
+fn speed_ceiling(secs: u64) -> Duration {
+    Duration::from_secs(secs.max(1))
+}
+
+/// The pinned listener of one lane, with the skipped-measurement warning
+/// when the controller address carries no host part.
+fn pinned_listener_addr(api_addr: &str, id: i64, port: u16) -> Option<String> {
+    let addr = speed::listener_addr(api_addr, port);
+    if addr.is_none() {
         tracing::warn!(
             id,
-            api_addr = %meow_cfg.api_addr,
+            api_addr = %api_addr,
             "cannot derive the pinned listener address from meow.api_addr, the measurement is skipped"
         );
-        return;
-    };
-    let now = now_ts();
+    }
+    addr
+}
 
-    if !network_cfg.trace_fields.is_empty() {
-        match speed::fetch_trace(
-            &network_cfg.trace_url,
-            &network_cfg.trace_fields,
-            &proxy_addr,
-        )
-        .await
-        {
-            Attempt {
-                ok: true,
-                value: AttemptValue::Trace(facts),
-                ..
-            } => {
-                journal(
-                    ctx,
-                    ProbeResultEntry {
-                        proxy_id: id,
-                        checked_at: now,
-                        ok: true,
-                        latency_ms: None,
-                        error: None,
-                        probe_kind: TRACE_KIND,
-                    },
-                )
-                .await;
-                if let Err(error) = proxies::trace_succeeded(&ctx.pool, id, now, &facts).await {
-                    tracing::warn!(id, %error, "failed to stamp the trace facts");
-                }
+/// Journal and stamp one trace attempt; returns whether the speed download
+/// may proceed. The value mismatch (a trace slot carrying a speed payload)
+/// counts as a failure, like an unsuccessful attempt.
+async fn record_trace_outcome(ctx: &Context, id: i64, now: i64, attempt: Attempt) -> bool {
+    match attempt {
+        Attempt {
+            ok: true,
+            value: AttemptValue::Trace(facts),
+            ..
+        } => {
+            journal(
+                ctx,
+                ProbeResultEntry {
+                    proxy_id: id,
+                    checked_at: now,
+                    ok: true,
+                    latency_ms: None,
+                    error: None,
+                    probe_kind: TRACE_KIND,
+                },
+            )
+            .await;
+            if let Err(error) = proxies::trace_succeeded(&ctx.pool, id, now, &facts).await {
+                tracing::warn!(id, %error, "failed to stamp the trace facts");
             }
-            Attempt { error, .. } => {
-                let error =
-                    sanitize_reason(&error.unwrap_or_else(|| "unknown trace failure".to_string()));
-                tracing::debug!(id, %error, "trace fetch through the pinned listener failed");
-                journal(
-                    ctx,
-                    ProbeResultEntry {
-                        proxy_id: id,
-                        checked_at: now,
-                        ok: false,
-                        latency_ms: None,
-                        error: Some(&error),
-                        probe_kind: TRACE_KIND,
-                    },
-                )
-                .await;
-                return;
-            }
+            true
+        }
+        Attempt { error, .. } => {
+            let error = attempt_error(error, "unknown trace failure");
+            tracing::debug!(id, %error, "trace fetch through the pinned listener failed");
+            journal(
+                ctx,
+                ProbeResultEntry {
+                    proxy_id: id,
+                    checked_at: now,
+                    ok: false,
+                    latency_ms: None,
+                    error: Some(&error),
+                    probe_kind: TRACE_KIND,
+                },
+            )
+            .await;
+            false
         }
     }
+}
 
-    // Out of budget while the trace ran: the measurement waits for the
-    // next cycle (the stale `speed_at` keeps the row due)
-    if budget.expired() {
-        tracing::debug!(id, "cycle budget spent before the speed download");
-        return;
-    }
-    let ceiling = Duration::from_secs(network_cfg.speed_time_ceiling_secs.max(1));
-    match speed::measure_speed(
-        &network_cfg.speed_url,
-        &network_cfg.speed_backup_url,
-        network_cfg.speed_bytes,
-        ceiling,
-        &proxy_addr,
-    )
-    .await
-    {
+/// Journal and stamp one speed attempt. Speed is a metric, never a verdict:
+/// a failure only journals the sanitized reason.
+async fn record_speed_outcome(ctx: &Context, id: i64, attempt: Attempt) {
+    match attempt {
         Attempt {
             ok: true,
             value: AttemptValue::Speed(mbps),
@@ -2297,8 +2288,7 @@ async fn measure_speed_and_trace(ctx: &Context, id: i64, port: u16, budget: Cycl
             }
         }
         Attempt { error, .. } => {
-            let error =
-                sanitize_reason(&error.unwrap_or_else(|| "unknown speed failure".to_string()));
+            let error = attempt_error(error, "unknown speed failure");
             tracing::debug!(id, %error, "speed download through the pinned listener failed");
             journal(
                 ctx,
@@ -2314,6 +2304,52 @@ async fn measure_speed_and_trace(ctx: &Context, id: i64, port: u16, budget: Cycl
             .await;
         }
     }
+}
+
+/// The measurement of one delay-verified tunnel: the trace fetch
+/// first, then the speed download, both through the row's pinned
+/// listener. Both are diagnostics (owner decision, 2026-11-21: the speed
+/// is a metric, never a verdict): a failed attempt journals its reason and
+/// leaves the previous facts, the status machine and the fail budget
+/// untouched. A failed trace skips the download for this cycle — a tunnel
+/// that cannot carry a few hundred bytes will not carry the payload
+/// either, and the row keeps its stale `speed_at` for the next batch.
+async fn measure_speed_and_trace(ctx: &Context, id: i64, port: u16, budget: CycleBudget) {
+    let meow_cfg = &ctx.config.meow;
+    let network_cfg = &ctx.config.network;
+    let Some(proxy_addr) = pinned_listener_addr(&meow_cfg.api_addr, id, port) else {
+        return;
+    };
+    let now = now_ts();
+
+    if !network_cfg.trace_fields.is_empty() {
+        let attempt = speed::fetch_trace(
+            &network_cfg.trace_url,
+            &network_cfg.trace_fields,
+            &proxy_addr,
+        )
+        .await;
+        if !record_trace_outcome(ctx, id, now, attempt).await {
+            return;
+        }
+    }
+
+    // Out of budget while the trace ran: the measurement waits for the
+    // next cycle (the stale `speed_at` keeps the row due)
+    if budget.expired() {
+        tracing::debug!(id, "cycle budget spent before the speed download");
+        return;
+    }
+    let ceiling = speed_ceiling(network_cfg.speed_time_ceiling_secs);
+    let attempt = speed::measure_speed(
+        &network_cfg.speed_url,
+        &network_cfg.speed_backup_url,
+        network_cfg.speed_bytes,
+        ceiling,
+        &proxy_addr,
+    )
+    .await;
+    record_speed_outcome(ctx, id, attempt).await;
 }
 
 /// A record the engine config cannot carry is a failed recheck: the
@@ -3342,3 +3378,281 @@ async fn shutdown_signal() -> anyhow::Result<()> {
 #[cfg(test)]
 #[path = "main_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod measure_speed_tests {
+    use super::*;
+    use axum::Router;
+    use axum::routing::get;
+
+    /// Fresh migrated SQLite in a scoped temp directory.
+    async fn temp_pool() -> (fumox_core::tempdir_lite::TempDir, DbPool) {
+        let dir = fumox_core::tempdir_lite::TempDir::new("probe-measure");
+        let cfg = fumox_core::config::DatabaseConfig {
+            path: dir.path().join("test.db"),
+            ..Default::default()
+        };
+        let pool = fumox_core::db::connect_pool(&cfg).await.unwrap();
+        fumox_core::db::migrate(&pool).await.unwrap();
+        (dir, pool)
+    }
+
+    /// Seed the linked proxy row the journal and the stamps write to.
+    async fn seed_proxy(pool: &DbPool) -> i64 {
+        sqlx::query(
+            "INSERT OR IGNORE INTO sources (id, name, url, enabled, encoding, cache_ttl_seconds, created_at, updated_at)
+             VALUES ('srcM0000000', 'measure-test', 'https://example.com', 1, 'auto', 3600, 1, 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let (id,): (i64,) = sqlx::query_as(
+            "INSERT INTO proxies (fingerprint, scheme, name, host, port, credential, status, created_at, updated_at)
+             VALUES (?, 'vless', 'n', '127.0.0.1', 443, 'c', 'ready', 1, 1)
+             RETURNING id",
+        )
+        .bind(format!("fp-{}", fumox_core::models::new_id()))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO proxy_source_links (proxy_id, source_id, seen_at) VALUES (?, 'srcM0000000', 1)",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// A mock mixed listener: an HTTP server the client dials as a proxy.
+    async fn spawn_mock(app: Router) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    /// The context for one measurement. The controller address used to
+    /// build the (validated) meow client is a loopback pair; `api_addr` is
+    /// then stored verbatim so a test can hand in an address the client
+    /// build would refuse but `listener_addr` cannot derive from.
+    fn measure_context(
+        pool: DbPool,
+        api_addr: &str,
+        port: u16,
+    ) -> (fumox_core::tempdir_lite::TempDir, Context) {
+        let dir = fumox_core::tempdir_lite::TempDir::new("probe-measure-cfg");
+        let mut config = AppConfig {
+            meow: fumox_core::config::MeowConfig {
+                api_addr: "127.0.0.1:1".to_string(),
+                config_path: dir.path().join("meow.yaml"),
+                ..Default::default()
+            },
+            network: fumox_core::config::NetworkConfig {
+                trace_fields: vec!["colo".to_string()],
+                trace_url: format!("http://127.0.0.1:{port}/cdn-cgi/trace"),
+                speed_url: format!("http://127.0.0.1:{port}/__down?bytes={{bytes}}"),
+                speed_backup_url: String::new(),
+                speed_bytes: 4096,
+                speed_time_ceiling_secs: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let meow = MeowClient::new(&config.meow).unwrap();
+        config.meow.api_addr = api_addr.to_string();
+        let ctx = Context {
+            pool,
+            config,
+            meow,
+            meow_retry_at: AtomicI64::new(0),
+            meow_backoff_secs: AtomicI64::new(60),
+            meow_document_has_secret: AtomicBool::new(true),
+        };
+        (dir, ctx)
+    }
+
+    async fn count_rows(pool: &DbPool, id: i64, kind: &str) -> i64 {
+        sqlx::query_as::<_, (i64,)>(
+            "SELECT COUNT(*) FROM probe_results WHERE proxy_id = ? AND probe_kind = ?",
+        )
+        .bind(id)
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .0
+    }
+
+    async fn row_ok(pool: &DbPool, id: i64, kind: &str) -> (i64, Option<String>) {
+        sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT ok, error FROM probe_results WHERE proxy_id = ? AND probe_kind = ?",
+        )
+        .bind(id)
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn measure_speed_attempt_error_uses_the_fallback_and_sanitizes() {
+        assert_eq!(
+            attempt_error(None, "unknown speed failure"),
+            "unknown speed failure"
+        );
+        assert_eq!(
+            attempt_error(Some("a\rb".to_string()), "fallback"),
+            "a\\u{d}b"
+        );
+    }
+
+    #[test]
+    fn measure_speed_ceiling_never_drops_below_one_second() {
+        assert_eq!(speed_ceiling(0), Duration::from_secs(1));
+        assert_eq!(speed_ceiling(7), Duration::from_secs(7));
+    }
+
+    #[test]
+    fn measure_speed_listener_addr_resolution_reports_none_for_an_empty_host() {
+        assert_eq!(pinned_listener_addr(":9090", 1, 7000), None);
+        assert_eq!(
+            pinned_listener_addr("127.0.0.1:9090", 1, 7000).as_deref(),
+            Some("127.0.0.1:7000")
+        );
+    }
+
+    #[tokio::test]
+    async fn measure_speed_and_trace_skips_when_the_listener_address_is_underivable() {
+        let (_dbdir, pool) = temp_pool().await;
+        let id = seed_proxy(&pool).await;
+        let (_cfgdir, ctx) = measure_context(pool.clone(), ":1", 1);
+
+        measure_speed_and_trace(&ctx, id, 1, CycleBudget::new(Duration::from_secs(60))).await;
+
+        assert_eq!(count_rows(&pool, id, TRACE_KIND).await, 0);
+        assert_eq!(count_rows(&pool, id, SPEED_KIND).await, 0);
+    }
+
+    #[tokio::test]
+    async fn measure_speed_and_trace_journals_the_trace_and_the_speed() {
+        let (_dbdir, pool) = temp_pool().await;
+        let id = seed_proxy(&pool).await;
+        let app = Router::new()
+            .route(
+                "/cdn-cgi/trace",
+                get(|| async { "ip=203.0.113.9\ncolo=FRA\n" }),
+            )
+            .route(
+                "/__down",
+                get(|| async { axum::body::Body::from(vec![0u8; 4096]) }),
+            );
+        let port = spawn_mock(app).await;
+        let (_cfgdir, ctx) = measure_context(pool.clone(), "127.0.0.1:1", port);
+
+        measure_speed_and_trace(&ctx, id, port, CycleBudget::new(Duration::from_secs(60))).await;
+
+        assert_eq!(count_rows(&pool, id, TRACE_KIND).await, 1);
+        assert_eq!(count_rows(&pool, id, SPEED_KIND).await, 1);
+        let (ip, speed_at): (Option<String>, Option<i64>) =
+            sqlx::query_as("SELECT egress_ip, speed_at FROM proxies WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(ip.as_deref(), Some("203.0.113.9"));
+        assert!(speed_at.is_some(), "the speed stamp must be written");
+    }
+
+    #[tokio::test]
+    async fn measure_speed_and_trace_stops_after_a_trace_failure() {
+        let (_dbdir, pool) = temp_pool().await;
+        let id = seed_proxy(&pool).await;
+        let app = Router::new()
+            .route(
+                "/cdn-cgi/trace",
+                get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/__down",
+                get(|| async { axum::body::Body::from(vec![0u8; 4096]) }),
+            );
+        let port = spawn_mock(app).await;
+        let (_cfgdir, ctx) = measure_context(pool.clone(), "127.0.0.1:1", port);
+
+        measure_speed_and_trace(&ctx, id, port, CycleBudget::new(Duration::from_secs(60))).await;
+
+        let (ok, error) = row_ok(&pool, id, TRACE_KIND).await;
+        assert_eq!(ok, 0);
+        assert!(error.as_deref().unwrap().contains("500"), "{error:?}");
+        assert_eq!(count_rows(&pool, id, SPEED_KIND).await, 0);
+    }
+
+    #[tokio::test]
+    async fn measure_speed_and_trace_skips_the_speed_when_the_budget_is_spent() {
+        let (_dbdir, pool) = temp_pool().await;
+        let id = seed_proxy(&pool).await;
+        let (_cfgdir, mut ctx) = measure_context(pool.clone(), "127.0.0.1:1", 1);
+        ctx.config.network.trace_fields.clear();
+        let budget = CycleBudget {
+            deadline: tokio::time::Instant::now() - Duration::from_secs(1),
+        };
+
+        measure_speed_and_trace(&ctx, id, 1, budget).await;
+
+        assert_eq!(count_rows(&pool, id, TRACE_KIND).await, 0);
+        assert_eq!(count_rows(&pool, id, SPEED_KIND).await, 0);
+    }
+
+    #[tokio::test]
+    async fn measure_speed_and_trace_journals_a_speed_failure() {
+        let (_dbdir, pool) = temp_pool().await;
+        let id = seed_proxy(&pool).await;
+        let app = Router::new().route(
+            "/__down",
+            get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let port = spawn_mock(app).await;
+        let (_cfgdir, mut ctx) = measure_context(pool.clone(), "127.0.0.1:1", port);
+        ctx.config.network.trace_fields.clear();
+
+        measure_speed_and_trace(&ctx, id, port, CycleBudget::new(Duration::from_secs(60))).await;
+
+        let (ok, error) = row_ok(&pool, id, SPEED_KIND).await;
+        assert_eq!(ok, 0);
+        assert!(error.as_deref().unwrap().contains("500"), "{error:?}");
+        assert_eq!(count_rows(&pool, id, TRACE_KIND).await, 0);
+    }
+
+    #[tokio::test]
+    async fn measure_speed_and_trace_treats_a_value_mismatch_as_a_failure() {
+        let (_dbdir, pool) = temp_pool().await;
+        let id = seed_proxy(&pool).await;
+        let (_cfgdir, ctx) = measure_context(pool.clone(), "127.0.0.1:1", 1);
+
+        let trace = Attempt {
+            ok: true,
+            value: AttemptValue::Speed(1.0),
+            error: None,
+        };
+        assert!(!record_trace_outcome(&ctx, id, 1, trace).await);
+        let speed = Attempt {
+            ok: true,
+            value: AttemptValue::Trace(Default::default()),
+            error: None,
+        };
+        record_speed_outcome(&ctx, id, speed).await;
+
+        assert_eq!(row_ok(&pool, id, TRACE_KIND).await.0, 0);
+        assert_eq!(row_ok(&pool, id, SPEED_KIND).await.0, 0);
+        assert_eq!(
+            row_ok(&pool, id, TRACE_KIND).await.1.as_deref(),
+            Some("unknown trace failure")
+        );
+        assert_eq!(
+            row_ok(&pool, id, SPEED_KIND).await.1.as_deref(),
+            Some("unknown speed failure")
+        );
+    }
+}

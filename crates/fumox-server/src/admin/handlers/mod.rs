@@ -456,43 +456,100 @@ async fn dashboard_triage_widgets(
 /// the page gets the class, which is what can be acted on without
 /// quoting the schema back at the operator.
 fn load_failure_reason(err: &fumox_core::Error) -> String {
-    let sqlx_err = match err {
-        fumox_core::Error::Sqlx(err) => err,
-        fumox_core::Error::Migration(_) => return "database migration error".to_string(),
-        _ => return "database error".to_string(),
-    };
-    match sqlx_err {
-        sqlx::Error::Database(db) => {
-            // sqlx reports the *extended* SQLite result code as a decimal
-            // string; its low byte is the primary result code, and the
-            // primary code is the class of the failure
-            // (https://www.sqlite.org/rescode.html).
-            let primary = db
-                .code()
-                .as_deref()
-                .and_then(|code| code.parse::<i32>().ok())
-                .map(|code| code & 0xff);
-            match primary {
-                Some(1) => "SQL logic error",                   // SQLITE_ERROR
-                Some(5) => "database is locked",                // SQLITE_BUSY
-                Some(6) => "table is locked",                   // SQLITE_LOCKED
-                Some(7) => "out of memory",                     // SQLITE_NOMEM
-                Some(8) => "read-only database",                // SQLITE_READONLY
-                Some(10) => "disk I/O error",                   // SQLITE_IOERR
-                Some(11) => "database disk image is malformed", // SQLITE_CORRUPT
-                Some(13) => "database or disk is full",         // SQLITE_FULL
-                Some(14) => "unable to open the database file", // SQLITE_CANTOPEN
-                Some(17) => "schema changed",                   // SQLITE_SCHEMA
-                Some(26) => "file is not a database",           // SQLITE_NOTADB
-                _ => "database error",
-            }
-            .to_string()
-        }
+    match err {
+        fumox_core::Error::Sqlx(err) => sqlx_failure_reason(err),
+        fumox_core::Error::Migration(_) => "database migration error".to_string(),
+        _ => "database error".to_string(),
+    }
+}
+
+/// The class of a driver failure, by variant.
+fn sqlx_failure_reason(err: &sqlx::Error) -> String {
+    match err {
+        sqlx::Error::Database(db) => sqlite_failure_reason(db.code().as_deref()),
         sqlx::Error::Io(_) => "connection I/O error".to_string(),
         sqlx::Error::PoolTimedOut => "connection pool timeout".to_string(),
         sqlx::Error::PoolClosed => "connection pool closed".to_string(),
         _ => "unexpected read error".to_string(),
     }
+}
+
+/// The class of a SQLite failure. sqlx reports the *extended* result code as
+/// a decimal string; only its low byte, the primary result code, is the class
+/// of the failure (https://www.sqlite.org/rescode.html).
+fn sqlite_failure_reason(code: Option<&str>) -> String {
+    match sqlite_primary_code(code) {
+        Some(primary) => sqlite_primary_failure_reason(primary).to_string(),
+        None => "database error".to_string(),
+    }
+}
+
+/// The primary result code out of the extended one the driver reports.
+fn sqlite_primary_code(code: Option<&str>) -> Option<i32> {
+    code.and_then(|code| code.parse::<i32>().ok())
+        .map(|code| code & 0xff)
+}
+
+/// The class of an SQLite primary result code. Dedicated texts exist only for
+/// the classes an operator can act on; the rest stay generic. Result codes are
+/// disjoint across the groups, so the group order does not change the answer.
+fn sqlite_primary_failure_reason(primary: i32) -> &'static str {
+    if let Some(reason) = sqlite_statement_failure_reason(primary) {
+        return reason;
+    }
+    if let Some(reason) = sqlite_lock_failure_reason(primary) {
+        return reason;
+    }
+    if let Some(reason) = sqlite_memory_failure_reason(primary) {
+        return reason;
+    }
+    if let Some(reason) = sqlite_storage_failure_reason(primary) {
+        return reason;
+    }
+    if let Some(reason) = sqlite_path_failure_reason(primary) {
+        return reason;
+    }
+    "database error"
+}
+
+/// A malformed statement or a schema that no longer matches the query.
+fn sqlite_statement_failure_reason(primary: i32) -> Option<&'static str> {
+    match primary {
+        1 => Some("SQL logic error"), // SQLITE_ERROR
+        17 => Some("schema changed"), // SQLITE_SCHEMA
+        _ => None,
+    }
+}
+
+/// Contention: another connection holds the database or table lock.
+fn sqlite_lock_failure_reason(primary: i32) -> Option<&'static str> {
+    match primary {
+        5 => Some("database is locked"), // SQLITE_BUSY
+        6 => Some("table is locked"),    // SQLITE_LOCKED
+        _ => None,
+    }
+}
+
+fn sqlite_memory_failure_reason(primary: i32) -> Option<&'static str> {
+    (primary == 7).then_some("out of memory") // SQLITE_NOMEM
+}
+
+/// The file behind the database: read-only, unbounded I/O, corruption,
+/// exhaustion or a foreign file.
+fn sqlite_storage_failure_reason(primary: i32) -> Option<&'static str> {
+    match primary {
+        8 => Some("read-only database"),                // SQLITE_READONLY
+        10 => Some("disk I/O error"),                   // SQLITE_IOERR
+        11 => Some("database disk image is malformed"), // SQLITE_CORRUPT
+        13 => Some("database or disk is full"),         // SQLITE_FULL
+        26 => Some("file is not a database"),           // SQLITE_NOTADB
+        _ => None,
+    }
+}
+
+/// The configured path cannot be opened at all.
+fn sqlite_path_failure_reason(primary: i32) -> Option<&'static str> {
+    (primary == 14).then_some("unable to open the database file") // SQLITE_CANTOPEN
 }
 
 #[allow(clippy::result_large_err)] // the Err is a finished Response, by design
@@ -2177,6 +2234,157 @@ mod tests {
                     "the dashboard SQL must bind {predicate:?}, not inline it"
                 );
             }
+        }
+    }
+
+    /// A driver error carrying a SQLite result code, as the driver reports
+    /// it (the extended code, decimal).
+    #[derive(Debug)]
+    struct FakeDbError {
+        code: Option<&'static str>,
+    }
+
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("boom")
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            "boom"
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            self.code.map(std::borrow::Cow::Borrowed)
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn db_error(code: Option<&'static str>) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(FakeDbError { code }))
+    }
+
+    fn reason_for(code: Option<&'static str>) -> String {
+        load_failure_reason(&fumox_core::Error::Sqlx(db_error(code)))
+    }
+
+    #[test]
+    fn load_failure_maps_sqlite_primary_codes_to_operator_texts() {
+        // Pins every mapped primary result code to the exact text the
+        // operator sees (https://www.sqlite.org/rescode.html).
+        for (primary, expected) in [
+            (1, "SQL logic error"),                   // SQLITE_ERROR
+            (5, "database is locked"),                // SQLITE_BUSY
+            (6, "table is locked"),                   // SQLITE_LOCKED
+            (7, "out of memory"),                     // SQLITE_NOMEM
+            (8, "read-only database"),                // SQLITE_READONLY
+            (10, "disk I/O error"),                   // SQLITE_IOERR
+            (11, "database disk image is malformed"), // SQLITE_CORRUPT
+            (13, "database or disk is full"),         // SQLITE_FULL
+            (14, "unable to open the database file"), // SQLITE_CANTOPEN
+            (17, "schema changed"),                   // SQLITE_SCHEMA
+            (26, "file is not a database"),           // SQLITE_NOTADB
+        ] {
+            assert_eq!(sqlite_primary_failure_reason(primary), expected);
+        }
+    }
+
+    #[test]
+    fn load_failure_reaches_the_page_through_the_driver_error() {
+        for (code, expected) in [
+            ("1", "SQL logic error"),
+            ("5", "database is locked"),
+            ("6", "table is locked"),
+            ("7", "out of memory"),
+            ("8", "read-only database"),
+            ("10", "disk I/O error"),
+            ("11", "database disk image is malformed"),
+            ("13", "database or disk is full"),
+            ("14", "unable to open the database file"),
+            ("17", "schema changed"),
+            ("26", "file is not a database"),
+        ] {
+            assert_eq!(reason_for(Some(code)), expected, "SQLite code {code}");
+        }
+    }
+
+    #[test]
+    fn load_failure_masks_extended_codes_to_the_primary_class() {
+        assert_eq!(sqlite_primary_code(Some("517")), Some(5));
+        assert_eq!(sqlite_primary_code(Some("8")), Some(8));
+        assert_eq!(sqlite_primary_code(None), None);
+        assert_eq!(sqlite_primary_code(Some("not-a-code")), None);
+        // SQLITE_BUSY_RECOVERY (261) and SQLITE_BUSY_SNAPSHOT (517) are
+        // both SQLITE_BUSY (5); SQLITE_READONLY_RECOVERY (264) is
+        // SQLITE_READONLY (8)
+        assert_eq!(reason_for(Some("261")), "database is locked");
+        assert_eq!(reason_for(Some("517")), "database is locked");
+        assert_eq!(reason_for(Some("264")), "read-only database");
+    }
+
+    #[test]
+    fn load_failure_falls_back_on_absent_or_unparseable_codes() {
+        assert_eq!(reason_for(None), "database error");
+        assert_eq!(reason_for(Some("not-a-code")), "database error");
+        // A primary code with no dedicated text falls back too
+        assert_eq!(reason_for(Some("9")), "database error");
+    }
+
+    #[test]
+    fn load_failure_maps_non_database_driver_errors() {
+        assert_eq!(
+            load_failure_reason(&fumox_core::Error::Sqlx(sqlx::Error::Io(
+                std::io::Error::other("disk gone")
+            ))),
+            "connection I/O error"
+        );
+        assert_eq!(
+            load_failure_reason(&fumox_core::Error::Sqlx(sqlx::Error::PoolTimedOut)),
+            "connection pool timeout"
+        );
+        assert_eq!(
+            load_failure_reason(&fumox_core::Error::Sqlx(sqlx::Error::PoolClosed)),
+            "connection pool closed"
+        );
+        assert_eq!(
+            load_failure_reason(&fumox_core::Error::Sqlx(sqlx::Error::RowNotFound)),
+            "unexpected read error"
+        );
+    }
+
+    #[test]
+    fn load_failure_maps_non_driver_errors() {
+        assert_eq!(
+            load_failure_reason(&fumox_core::Error::Migration(
+                sqlx::migrate::MigrateError::VersionMissing(0)
+            )),
+            "database migration error"
+        );
+        for err in [
+            fumox_core::Error::Database("x".into()),
+            fumox_core::Error::NotFound("x".into()),
+            fumox_core::Error::Config("x".into()),
+            fumox_core::Error::Parse("x".into()),
+        ] {
+            assert_eq!(load_failure_reason(&err), "database error");
         }
     }
 }

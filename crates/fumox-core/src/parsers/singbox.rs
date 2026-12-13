@@ -613,9 +613,8 @@ fn native_transport_params(
     push_param(params, true, network_key, network);
     match network {
         "ws" => native_ws_params(transport, params),
-        "httpupgrade" => native_httpupgrade_params(transport, params),
         "grpc" => native_grpc_params(transport, params),
-        "http" | "h2" => native_http_params(transport, params),
+        "httpupgrade" | "http" | "h2" => native_host_path_params(transport, params),
         _ => {}
     }
     // Unmapped transport fields (`early_data_header_name`, `max_early_data`,
@@ -649,27 +648,20 @@ fn native_ws_params(transport: &Map<String, Value>, params: &mut Vec<Param>) {
     }
 }
 
-fn native_httpupgrade_params(transport: &Map<String, Value>, params: &mut Vec<Param>) {
+/// The `host`/`path` pair shared by httpupgrade, http and h2. `host` may be
+/// an array in this grammar and is joined, the same shape a URI carries.
+fn native_host_path_params(transport: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(host) = string_or_joined_array(transport.get("host")) {
+        push_param(params, true, "host", host);
+    }
     if let Some(path) = str_field(transport, "path") {
         push_param(params, true, "path", path);
-    }
-    if let Some(host) = str_field(transport, "host") {
-        push_param(params, true, "host", host);
     }
 }
 
 fn native_grpc_params(transport: &Map<String, Value>, params: &mut Vec<Param>) {
     if let Some(service) = str_field(transport, "service_name") {
         push_param(params, true, "serviceName", service);
-    }
-}
-
-fn native_http_params(transport: &Map<String, Value>, params: &mut Vec<Param>) {
-    if let Some(host) = string_or_joined_array(transport.get("host")) {
-        push_param(params, true, "host", host);
-    }
-    if let Some(path) = str_field(transport, "path") {
-        push_param(params, true, "path", path);
     }
 }
 
@@ -1025,11 +1017,6 @@ fn xray_settings_list<'a>(
     Ok((list.iter().filter_map(Value::as_object).collect(), junk))
 }
 
-/// The endpoint of one Xray element: `address`/`port`.
-fn xray_endpoint(map: &Map<String, Value>) -> Result<(String, u16), String> {
-    endpoint_fields(map, "address", "port", "xray")
-}
-
 /// Map `streamSettings` onto parameters; `network_key` is `type` for the
 /// URI-family schemes, `net` for vmess. `security` is the NAME of the key
 /// spelling TLS-on for the scheme (see [`native_tls_params`]).
@@ -1095,37 +1082,38 @@ fn push_reality_on(security: Option<&str>, params: &mut Vec<Param>) {
     }
 }
 
-fn xray_tls_settings_params(tls: &Map<String, Value>, params: &mut Vec<Param>) {
-    if let Some(sni) = str_field(tls, "serverName") {
+/// The identity fields of an Xray security block, plus the block's `extra`
+/// `(source, target)` pairs — REALITY adds its key pair, TLS adds none.
+fn xray_identity_params(
+    block: &Map<String, Value>,
+    extra: &[(&str, &str)],
+    params: &mut Vec<Param>,
+) {
+    if let Some(sni) = str_field(block, "serverName") {
         push_param(params, true, "sni", sni);
     }
-    if let Some(fp) = str_field(tls, "fingerprint") {
+    if let Some(fp) = str_field(block, "fingerprint") {
         push_param(params, true, "fp", fp);
     }
-    if let Some(alpn) = string_or_joined_array(tls.get("alpn")) {
+    if let Some(alpn) = string_or_joined_array(block.get("alpn")) {
         push_param(params, true, "alpn", alpn);
     }
-    if xray_truthy(tls, "allowInsecure") {
+    for (from, target) in extra {
+        if let Some(value) = str_field(block, from) {
+            push_param(params, true, target, value);
+        }
+    }
+    if xray_truthy(block, "allowInsecure") {
         push_param(params, true, "insecure", "true");
     }
 }
 
+fn xray_tls_settings_params(tls: &Map<String, Value>, params: &mut Vec<Param>) {
+    xray_identity_params(tls, &[], params);
+}
+
 fn xray_reality_settings_params(reality: &Map<String, Value>, params: &mut Vec<Param>) {
-    if let Some(sni) = str_field(reality, "serverName") {
-        push_param(params, true, "sni", sni);
-    }
-    if let Some(fp) = str_field(reality, "fingerprint") {
-        push_param(params, true, "fp", fp);
-    }
-    if let Some(pbk) = str_field(reality, "publicKey") {
-        push_param(params, true, "pbk", pbk);
-    }
-    if let Some(sid) = str_field(reality, "shortId") {
-        push_param(params, true, "sid", sid);
-    }
-    if xray_truthy(reality, "allowInsecure") {
-        push_param(params, true, "insecure", "true");
-    }
+    xray_identity_params(reality, &[("publicKey", "pbk"), ("shortId", "sid")], params);
 }
 
 /// Map the transport half of `streamSettings` onto parameters: the settings
@@ -1139,8 +1127,8 @@ fn xray_transport_params(
     match network {
         "ws" => xray_ws_params(stream, params),
         "grpc" => xray_grpc_params(stream, params),
-        "http" | "h2" => xray_http_params(stream, params),
-        "httpupgrade" => xray_httpupgrade_params(stream, params),
+        "http" | "h2" => xray_host_path_params(stream, "httpSettings", params),
+        "httpupgrade" => xray_host_path_params(stream, "httpupgradeSettings", params),
         "xhttp" | "splithttp" => xray_xhttp_params(stream, params),
         // The mKCP and QUIC transports have no URI spelling the clients
         // understand, so their whole settings block passes through as one
@@ -1195,27 +1183,17 @@ fn xray_grpc_params(stream: &Map<String, Value>, params: &mut Vec<Param>) {
     }
 }
 
-fn xray_http_params(stream: &Map<String, Value>, params: &mut Vec<Param>) {
-    if let Some(http) = stream.get("httpSettings").and_then(Value::as_object) {
-        if let Some(host) = string_or_joined_array(http.get("host")) {
+/// The `host`/`path` pair of an Xray `http`-family block, with the rest of
+/// the block passed through. `host` may be an array and is joined.
+fn xray_host_path_params(stream: &Map<String, Value>, settings_key: &str, params: &mut Vec<Param>) {
+    if let Some(block) = stream.get(settings_key).and_then(Value::as_object) {
+        if let Some(host) = string_or_joined_array(block.get("host")) {
             push_param(params, true, "host", host);
         }
-        if let Some(path) = str_field(http, "path") {
+        if let Some(path) = str_field(block, "path") {
             push_param(params, true, "path", path);
         }
-        passthrough_settings(params, http, &["host", "path"]);
-    }
-}
-
-fn xray_httpupgrade_params(stream: &Map<String, Value>, params: &mut Vec<Param>) {
-    if let Some(upgrade) = stream.get("httpupgradeSettings").and_then(Value::as_object) {
-        if let Some(path) = str_field(upgrade, "path") {
-            push_param(params, true, "path", path);
-        }
-        if let Some(host) = str_field(upgrade, "host") {
-            push_param(params, true, "host", host);
-        }
-        passthrough_settings(params, upgrade, &["path", "host"]);
+        passthrough_settings(params, block, &["host", "path"]);
     }
 }
 
@@ -1383,9 +1361,13 @@ fn host_port_name(host: &str, port: u16) -> String {
     }
 }
 
-/// The endpoint of one sing-box native outbound: `server`/`server_port`.
+/// The endpoint of one element: `server`/`server_port` for a sing-box
+/// native outbound, `address`/`port` for an Xray one.
 fn native_endpoint(map: &Map<String, Value>) -> Result<(String, u16), String> {
     endpoint_fields(map, "server", "server_port", "sing-box")
+}
+fn xray_endpoint(map: &Map<String, Value>) -> Result<(String, u16), String> {
+    endpoint_fields(map, "address", "port", "xray")
 }
 
 /// The endpoint pair of an outbound/endpoint element; `dialect` prefixes
@@ -1672,6 +1654,19 @@ mod tests {
         assert_eq!(entry.param("path"), Some("/up"));
         assert_eq!(entry.param("host"), Some("up.example.net"));
         assert_output_round_trip(&entry);
+    }
+
+    /// Native `httpupgrade` takes the same `host` array form as `http`.
+    #[test]
+    fn the_native_httpupgrade_transport_joins_the_host_array() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"u2","server":"h.example.com","server_port":443,
+                "uuid":"u1",
+                "transport":{"type":"httpupgrade","host":["a.example.net","b.example.net"],
+                             "path":"/up"}}]}"#,
+        );
+        assert_eq!(entry.param("host"), Some("a.example.net,b.example.net"));
+        assert_eq!(entry.param("path"), Some("/up"));
     }
 
     /// Native `http`/`h2`: the `host` list flattens onto one comma-joined

@@ -1421,35 +1421,52 @@ mod tests {
         }
     }
 
-    /// The cache lifetime is the configured one: positives and negatives
-    /// expire alike, and an expired host is looked up again.
+    /// The cache lifetime is the configured one: a verdict stays while the
+    /// lifetime lasts and is gone once it passed, positives and negatives
+    /// alike, and an expired host is looked up again. The two sides are
+    /// checked with two resolvers, so that neither depends on how fast the
+    /// machine is: retention gets a lifetime no lookup can outlast, and
+    /// expiry waits for the lifetime to pass instead of assuming it has.
     #[tokio::test]
     async fn the_fixture_cache_expires_after_the_configured_ttl() {
-        let resolver = GeoResolver::with_cache_ttl(
-            &GeoConfig {
-                enabled: true,
-                db_dir: fixture_db_dir("ttl"),
-                ..Default::default()
-            },
-            Duration::from_millis(50),
-        );
-        resolver.resolve("81.19.44.10").await.expect("known");
-        resolver.resolve("192.0.1.1").await;
-        assert!(resolver.facts.get("81.19.44.10").await.is_some());
+        let cfg = GeoConfig {
+            enabled: true,
+            db_dir: fixture_db_dir("ttl"),
+            ..Default::default()
+        };
+
+        let kept = GeoResolver::with_cache_ttl(&cfg, Duration::from_secs(3600));
+        kept.resolve("81.19.44.10").await.expect("known");
+        kept.resolve("192.0.1.1").await;
+        assert!(kept.facts.get("81.19.44.10").await.is_some());
         assert!(
-            resolver.dns_failures.get("192.0.1.1").await.is_none(),
+            kept.dns_failures.get("192.0.1.1").await.is_none(),
             "a no-record verdict is a fact, not a DNS failure"
         );
 
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let expiring = GeoResolver::with_cache_ttl(&cfg, Duration::from_millis(1));
+        expiring.resolve("81.19.44.10").await.expect("known");
+        expiring.resolve("192.0.1.1").await;
+        wait_for_expiry(&expiring.facts, "81.19.44.10").await;
+        wait_for_expiry(&expiring.facts, "192.0.1.1").await;
         assert!(
-            resolver.facts.get("81.19.44.10").await.is_none(),
-            "the positive verdict expired"
-        );
-        assert!(
-            resolver.resolve("81.19.44.10").await.is_some(),
+            expiring.resolve("81.19.44.10").await.is_some(),
             "an expired host is looked up again"
         );
+    }
+
+    /// Waits until the cache has dropped the key. A slow machine makes the
+    /// wait longer, never a failure; the bound is far above any lifetime a
+    /// test configures, so exceeding it means the entry never expires.
+    async fn wait_for_expiry(cache: &Cache<String, Verdict>, key: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while cache.get(key).await.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the verdict for {key} never expired"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// The cache key and the DNS query see the normalized host: case, a

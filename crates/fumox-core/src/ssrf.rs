@@ -224,28 +224,73 @@ pub enum DenialReason {
 
 impl std::fmt::Display for DenialReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
+        f.write_str(self.description())
+    }
+}
+
+/// The refusal texts are grouped by the kind of range they name, so no one
+/// function carries all fifteen `match` arms: the private-block group, the
+/// special-purpose/documentation group, the non-unicast group and the
+/// IPv6-only group are separate helpers. `description` only routes a reason
+/// to its group; the user-facing wording is unchanged and pinned verbatim by
+/// `denial_reason_display_texts_are_exact`.
+impl DenialReason {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Loopback | Self::Rfc1918 | Self::LinkLocal | Self::Cgnat => {
+                self.private_range_text()
+            }
+            Self::TestNet | Self::Benchmark | Self::IetfProtocols | Self::Reserved => {
+                self.special_purpose_text()
+            }
+            Self::ThisNetwork | Self::Unspecified | Self::Broadcast | Self::Multicast => {
+                self.non_unicast_text()
+            }
+            Self::UniqueLocal | Self::SiteLocal | Self::Nat64LocalUse => self.ipv6_only_text(),
+        }
+    }
+
+    fn private_range_text(self) -> &'static str {
+        match self {
             Self::Loopback => "loopback address (127.0.0.0/8, ::1)",
             Self::Rfc1918 => "RFC1918 private address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)",
             Self::LinkLocal => {
                 "link-local address (169.254.0.0/16 incl. the cloud metadata endpoint, fe80::/10)"
             }
             Self::Cgnat => "CGNAT address (100.64.0.0/10)",
+            _ => unreachable!("only private-range reasons reach this helper"),
+        }
+    }
+
+    fn special_purpose_text(self) -> &'static str {
+        match self {
             Self::TestNet => {
                 "TEST-NET documentation address (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32)"
             }
             Self::Benchmark => "benchmark address (198.18.0.0/15, 2001:2::/48)",
             Self::IetfProtocols => "IETF protocol assignment address (192.0.0.0/24)",
             Self::Reserved => "reserved address (240.0.0.0/4, 255.0.0.0/8)",
+            _ => unreachable!("only special-purpose reasons reach this helper"),
+        }
+    }
+
+    fn non_unicast_text(self) -> &'static str {
+        match self {
             Self::ThisNetwork => "this-network address (0.0.0.0/8)",
             Self::Unspecified => "unspecified address (0.0.0.0, ::)",
             Self::Broadcast => "broadcast address (255.255.255.255)",
             Self::Multicast => "multicast address (224.0.0.0/4, ff00::/8)",
+            _ => unreachable!("only non-unicast reasons reach this helper"),
+        }
+    }
+
+    fn ipv6_only_text(self) -> &'static str {
+        match self {
             Self::UniqueLocal => "unique-local address (fc00::/7)",
             Self::SiteLocal => "site-local address (fec0::/10, deprecated)",
             Self::Nat64LocalUse => "local-use NAT64 prefix (64:ff9b:1::/48)",
-        };
-        f.write_str(text)
+            _ => unreachable!("only IPv6-only reasons reach this helper"),
+        }
     }
 }
 
@@ -1139,6 +1184,98 @@ mod tests {
         ] {
             assert!(check_ip(ip(addr), false).is_err(), "{addr} must be blocked");
         }
+    }
+
+    fn assert_text(reason: DenialReason, expected: &str) {
+        assert_eq!(reason.description(), expected);
+        assert_eq!(reason.to_string(), expected);
+    }
+
+    /// Every refusal branch of `Display` has its exact user-facing text
+    /// pinned: the journal lines and the probe tests match on those words,
+    /// so a rewording or a swapped arm must fail here.
+    #[test]
+    fn denial_reason_display_texts_are_exact() {
+        assert_text(
+            DenialReason::Loopback,
+            "loopback address (127.0.0.0/8, ::1)",
+        );
+        assert_text(
+            DenialReason::Rfc1918,
+            "RFC1918 private address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)",
+        );
+        assert_text(
+            DenialReason::LinkLocal,
+            "link-local address (169.254.0.0/16 incl. the cloud metadata endpoint, fe80::/10)",
+        );
+        assert_text(DenialReason::Cgnat, "CGNAT address (100.64.0.0/10)");
+        assert_text(
+            DenialReason::TestNet,
+            "TEST-NET documentation address (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32)",
+        );
+        assert_text(
+            DenialReason::Benchmark,
+            "benchmark address (198.18.0.0/15, 2001:2::/48)",
+        );
+        assert_text(
+            DenialReason::IetfProtocols,
+            "IETF protocol assignment address (192.0.0.0/24)",
+        );
+        assert_text(
+            DenialReason::Reserved,
+            "reserved address (240.0.0.0/4, 255.0.0.0/8)",
+        );
+        assert_text(
+            DenialReason::ThisNetwork,
+            "this-network address (0.0.0.0/8)",
+        );
+        assert_text(
+            DenialReason::Unspecified,
+            "unspecified address (0.0.0.0, ::)",
+        );
+        assert_text(
+            DenialReason::Broadcast,
+            "broadcast address (255.255.255.255)",
+        );
+        assert_text(
+            DenialReason::Multicast,
+            "multicast address (224.0.0.0/4, ff00::/8)",
+        );
+        assert_text(DenialReason::UniqueLocal, "unique-local address (fc00::/7)");
+        assert_text(
+            DenialReason::SiteLocal,
+            "site-local address (fec0::/10, deprecated)",
+        );
+        assert_text(
+            DenialReason::Nat64LocalUse,
+            "local-use NAT64 prefix (64:ff9b:1::/48)",
+        );
+    }
+
+    /// The guard arms of the four text helpers are unreachable through
+    /// `description`; these calls prove each one fires for a foreign reason.
+    #[test]
+    #[should_panic(expected = "only private-range reasons")]
+    fn private_range_text_only_accepts_its_group() {
+        let _ = DenialReason::TestNet.private_range_text();
+    }
+
+    #[test]
+    #[should_panic(expected = "only special-purpose reasons")]
+    fn special_purpose_text_only_accepts_its_group() {
+        let _ = DenialReason::Loopback.special_purpose_text();
+    }
+
+    #[test]
+    #[should_panic(expected = "only non-unicast reasons")]
+    fn non_unicast_text_only_accepts_its_group() {
+        let _ = DenialReason::UniqueLocal.non_unicast_text();
+    }
+
+    #[test]
+    #[should_panic(expected = "only IPv6-only reasons")]
+    fn ipv6_only_text_only_accepts_its_group() {
+        let _ = DenialReason::Cgnat.ipv6_only_text();
     }
 
     /// The reason texts keep the markers the probe tests and the journal

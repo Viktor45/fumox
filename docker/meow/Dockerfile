@@ -37,19 +37,19 @@
 # the build context is THIS directory, docker/meow:
 #
 #   docker build \
-#     --build-arg MEOW_VERSION=v0.30.0 \
-#     --build-arg MEOW_SHA256_AMD64=6866502ee06dc4683d2a5fa607bb9598599d20769b2fdc80837ae80c5b7d238a \
-#     --build-arg MEOW_SHA256_ARM64=06c5eb192e819a777a9ac1cd104978828dd682080effd9cc081dd988b9134d0c \
+#     --build-arg MEOW_VERSION=v0.33.1 \
+#     --build-arg MEOW_SHA256_AMD64=c101f8b67716699835dd430f1b7f07404866634adf3a279a90725498cab77bf0 \
+#     --build-arg MEOW_SHA256_ARM64=19cd19555b55575d15974548ba60c84ee64b80e04917c9cc7f7d929fdce7deaf \
 #     -t fumox-meow \
 #     -f docker/meow/Dockerfile docker/meow
 #
 # Multi-arch: BuildKit supplies TARGETARCH (linux/amd64, linux/arm64)
 
-ARG MEOW_VERSION=v0.30.0
+ARG MEOW_VERSION=v0.33.1
 # sha256 of meow-<version>-<target>.tar.gz, as published in the release's
 # checksum file; bump together with MEOW_VERSION
-ARG MEOW_SHA256_AMD64=6866502ee06dc4683d2a5fa607bb9598599d20769b2fdc80837ae80c5b7d238a
-ARG MEOW_SHA256_ARM64=06c5eb192e819a777a9ac1cd104978828dd682080effd9cc081dd988b9134d0c
+ARG MEOW_SHA256_AMD64=c101f8b67716699835dd430f1b7f07404866634adf3a279a90725498cab77bf0
+ARG MEOW_SHA256_ARM64=19cd19555b55575d15974548ba60c84ee64b80e04917c9cc7f7d929fdce7deaf
 
 # alpine:3.24 pinned by digest, the same multi-arch index the fumox image
 # pins; bump the pin deliberately, together with security updates

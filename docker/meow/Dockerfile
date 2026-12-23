@@ -53,7 +53,7 @@ ARG MEOW_SHA256_ARM64=06c5eb192e819a777a9ac1cd104978828dd682080effd9cc081dd988b9
 
 # alpine:3.24 pinned by digest, the same multi-arch index the fumox image
 # pins; bump the pin deliberately, together with security updates
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS fetch
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS fetch
 ARG MEOW_VERSION
 ARG MEOW_SHA256_AMD64
 ARG MEOW_SHA256_ARM64
@@ -111,7 +111,7 @@ RUN set -eux; \
     rm -rf "/tmp/${asset_name}" /tmp/meow-extract
 
 # Same pinned digest as the fetch stage above
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 # The runtime packages float with the mirror, same reasoning as above;
 # `apk upgrade` first, so the base image's own packages move with the mirror
 # as well: the digest pins the base filesystem, not the package set on top

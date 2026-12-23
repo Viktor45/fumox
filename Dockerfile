@@ -171,7 +171,7 @@ FROM build-${BUILD_CACHE} AS builder
 # musl-static, so the image needs no C library for the app. Pinned by the
 # multi-arch index digest like the chef stage; the meow image pins the same
 # base and the same digest, bump the pins together
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 # Runtime packages float with the mirror, same reasoning as the chef stage;
 # `apk upgrade` runs first, so the base image's own packages (busybox, musl,
 # zlib) move with the mirror too: the digest pins the base filesystem, not

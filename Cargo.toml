@@ -97,7 +97,7 @@ clap = { version = "4", features = ["derive"] }
 
 # Caching / geo
 moka = { version = "0.12", features = ["future"] }
-maxminddb = "0.33"
+maxminddb = "0.34"
 
 # Utilities
 nanoid = "0.5"

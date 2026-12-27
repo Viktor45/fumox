@@ -23,7 +23,7 @@ use crate::fetcher::Fetcher;
 use crate::ingest;
 use fumox_core::db::DbPool;
 use fumox_core::geo::GeoResolver;
-use fumox_core::models::{Source, now_ts};
+use fumox_core::models::{ErrorClass, Source, now_ts};
 use fumox_core::repo::{fetch_log, probe, sources};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -905,7 +905,7 @@ fn spawn_ingest(
         match attempt {
             Ok(Some(outcome)) => {
                 drop(in_flight);
-                report_outcome(&env.caches, &events, &source_id, outcome).await;
+                report_outcome(&env.pool, &env.caches, &events, &source_id, outcome).await;
             }
             Ok(None) => {
                 // The semaphore is closed (the process is shutting down), or
@@ -934,6 +934,7 @@ fn spawn_ingest(
                         "duration_ms": duration_ms,
                     }),
                 );
+                auto_disable_failed_source(&env.pool, &env.caches, &source_id, "timeout").await;
             }
         }
     };
@@ -1033,6 +1034,7 @@ struct FailureReport {
 /// failure, funnel every failed branch into one `fetch.failed`
 /// publication (see [`FailureReport`]).
 async fn report_outcome(
+    pool: &DbPool,
     caches: &Caches,
     events: &EventBus,
     source_id: &str,
@@ -1059,7 +1061,56 @@ async fn report_outcome(
         failed @ (ingest::IngestOutcome::FetchFailed { .. }
         | ingest::IngestOutcome::ParseFailed { .. }
         | ingest::IngestOutcome::StorageFailed { .. }) => {
+            // A network failure or an unrecoverable client error for this
+            // source must not take the profiles that include it down: disable
+            // it so the next render skips it and serves the remaining members,
+            // then drop the renderings that still contain its data. Temporary
+            // server errors and parse errors keep the stale-snapshot path.
+            let fetch_error_class = match &failed {
+                ingest::IngestOutcome::FetchFailed { failure, .. }
+                    if matches!(
+                        failure.error_class(),
+                        ErrorClass::Network | ErrorClass::HttpClient
+                    ) =>
+                {
+                    Some(failure.error_class().as_str())
+                }
+                _ => None,
+            };
             report_failure(events, source_id, &failed);
+            if let Some(error_class) = fetch_error_class {
+                auto_disable_failed_source(pool, caches, source_id, error_class).await;
+            }
+        }
+    }
+}
+
+/// Disable a source after a failed fetch, log it and invalidate every cached
+/// rendering built from it. The profile renderer skips disabled members, so
+/// the profiles that include the source keep serving the remaining ones.
+async fn auto_disable_failed_source(
+    pool: &DbPool,
+    caches: &Caches,
+    source_id: &str,
+    error_class: &str,
+) {
+    match sources::set_enabled(pool, source_id, false).await {
+        Ok(true) => {
+            caches.invalidate_processed_for_source(source_id).await;
+            tracing::warn!(
+                source = %source_id,
+                error_class = %error_class,
+                "source automatically disabled after fetch failure"
+            );
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(
+                source = %source_id,
+                error_class = %error_class,
+                error = %err,
+                "failed to automatically disable the source after a fetch failure"
+            );
         }
     }
 }
@@ -2475,6 +2526,58 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), wait)
             .await
             .unwrap_or_else(|_| panic!("{name} did not arrive in time"))
+    }
+
+    /// A network fetch failure disables the source, logs it, and drops the
+    /// renderings that included it so profiles keep serving the remaining
+    /// members on the next request.
+    #[tokio::test]
+    async fn a_network_fetch_failure_disables_the_source_and_drops_its_renderings() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let pool = test_pool().await;
+        let source = test_source("srcNetFail0", format!("http://{addr}/sub"), 0, None);
+        sources::create(&pool, &source).await.unwrap();
+        let (env, _state, events) = test_env(pool.clone(), test_fetch_config()).await;
+        seed_rendering(&env.caches, "sub:profNetFail", "srcNetFail0").await;
+        assert!(
+            env.caches.processed_get("sub:profNetFail").await.is_some(),
+            "the seeded rendering exists before the failure"
+        );
+
+        let (_guard, captured) = capture_logs(tracing::Level::WARN);
+        let outcome = crate::ingest::ingest_source(
+            &env.pool,
+            &env.fetcher,
+            &env.geo,
+            env.settings,
+            &source,
+            false,
+        )
+        .await;
+        assert!(
+            matches!(outcome, crate::ingest::IngestOutcome::FetchFailed { .. }),
+            "the refused connection is a fetch failure, got: {outcome:?}"
+        );
+        report_outcome(&env.pool, &env.caches, &events, &source.id, outcome).await;
+
+        let stored = sources::get(&pool, "srcNetFail0").await.unwrap().unwrap();
+        assert!(
+            !stored.enabled,
+            "the source must be disabled after a network fetch failure"
+        );
+        assert!(
+            env.caches.processed_get("sub:profNetFail").await.is_none(),
+            "renderings that included the failed source must be invalidated"
+        );
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("source automatically disabled after fetch failure"),
+            "the auto-disable must be logged: {logs}"
+        );
+        assert!(logs.contains("srcNetFail0"), "{logs}");
     }
 
     /// The classified upstream failure publishes the full `fetch.failed`

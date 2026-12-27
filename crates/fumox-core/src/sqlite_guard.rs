@@ -81,6 +81,9 @@ const RULES: &[TableRule] = &[
             "latency_ms",
             "ladder_at",
             "ladder_step",
+            // The probe clears the deferred-retirement marker when it moves
+            // a row to `removed` (see `RETIRE_SET` in `repo::proxies`)
+            "retire_pending",
             "last_t2_failed_at",
             "last_t2_checked_at",
             "updated_at",
@@ -396,6 +399,7 @@ mod tests {
             "latency_ms",
             "ladder_at",
             "ladder_step",
+            "retire_pending",
             "last_t2_failed_at",
             "last_t2_checked_at",
             "updated_at",

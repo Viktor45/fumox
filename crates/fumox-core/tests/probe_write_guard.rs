@@ -215,6 +215,126 @@ async fn the_probe_may_write_its_own_bookkeeping() {
 }
 
 #[tokio::test]
+async fn the_probe_may_retire_quarantined_and_pending_proxies() {
+    use fumox_core::repo::proxies::{
+        quarantine_oldest_to_removed, quarantine_to_removed, retire_pending_checked,
+    };
+
+    let dir = TempDir::new("retire");
+    let cfg = DatabaseConfig {
+        path: dir.path().join("fumox.db"),
+        ..Default::default()
+    };
+    let server = db::connect_pool(&cfg).await.unwrap();
+    db::migrate(&server).await.unwrap();
+
+    // The overflow guard's hard drain and the deferred-retirement sweep
+    // share `RETIRE_SET`, which clears `retire_pending` together with the
+    // quarantine bookkeeping. The probe's authorizer has to allow every
+    // column that fragment writes, not only the health columns.
+    for (fingerprint, quarantined_at) in [("fp-q1", 100_i64), ("fp-q2", 200_i64)] {
+        sqlx::query(
+            "INSERT INTO proxies
+                 (fingerprint, scheme, host, port, credential, status,
+                  quarantined_at, ladder_at, ladder_step, created_at, updated_at)
+             VALUES (?, 'vless', 'origin.example', 443, 'secret', 'quarantine', ?, ?, 1, 0, 0)",
+        )
+        .bind(fingerprint)
+        .bind(quarantined_at)
+        .bind(quarantined_at)
+        .execute(&server)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO proxies
+             (fingerprint, scheme, host, port, credential, status, retire_pending,
+              created_at, updated_at)
+         VALUES ('fp-p1', 'vless', 'origin.example', 443, 'secret', 'unknown', 1, 0, 0)",
+    )
+    .execute(&server)
+    .await
+    .unwrap();
+    let (pending_id,): (i64,) =
+        sqlx::query_as("SELECT id FROM proxies WHERE fingerprint = 'fp-p1'")
+            .fetch_one(&server)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, probe_kind)
+         VALUES (?, 10, 0, 'tcp')",
+    )
+    .bind(pending_id)
+    .execute(&server)
+    .await
+    .unwrap();
+
+    let probe = db::connect_probe_pool(&cfg).await.unwrap();
+
+    assert_eq!(
+        quarantine_to_removed(&probe)
+            .await
+            .expect("the probe drains the quarantine on hard overflow"),
+        2
+    );
+    assert_eq!(
+        retire_pending_checked(&probe)
+            .await
+            .expect("the probe retires pending rows after their first check"),
+        1
+    );
+
+    // Grow the quarantine again to exercise the soft-trim statement, the
+    // other user of the same retirement fragment
+    for (fingerprint, quarantined_at) in [("fp-q3", 50_i64), ("fp-q4", 150_i64), ("fp-q5", 300_i64)]
+    {
+        sqlx::query(
+            "INSERT INTO proxies
+                 (fingerprint, scheme, host, port, credential, status,
+                  quarantined_at, ladder_at, ladder_step, created_at, updated_at)
+             VALUES (?, 'vless', 'origin.example', 443, 'secret', 'quarantine', ?, ?, 1, 0, 0)",
+        )
+        .bind(fingerprint)
+        .bind(quarantined_at)
+        .bind(quarantined_at)
+        .execute(&server)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        quarantine_oldest_to_removed(&probe, 1)
+            .await
+            .expect("the probe trims the oldest quarantined rows on soft overflow"),
+        1
+    );
+
+    let (status, retire_pending): (String, i64) =
+        sqlx::query_as("SELECT status, retire_pending FROM proxies WHERE fingerprint = 'fp-p1'")
+            .fetch_one(&probe)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), retire_pending), ("removed", 0));
+    let (status,): (String,) =
+        sqlx::query_as("SELECT status FROM proxies WHERE fingerprint = 'fp-q1'")
+            .fetch_one(&probe)
+            .await
+            .unwrap();
+    assert_eq!(status, "removed");
+    let (trimmed, remaining): (i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT COUNT(*) FROM proxies WHERE fingerprint IN ('fp-q3','fp-q4','fp-q5') AND status = 'removed'),
+             (SELECT COUNT(*) FROM proxies WHERE fingerprint IN ('fp-q3','fp-q4','fp-q5') AND status = 'quarantine')",
+    )
+    .fetch_one(&probe)
+    .await
+    .unwrap();
+    assert_eq!((trimmed, remaining), (1, 2));
+
+    drop(probe);
+    drop(server);
+}
+
+#[tokio::test]
 async fn the_probe_applies_the_schema_before_its_connections_are_restricted() {
     let dir = TempDir::new("migrate");
     let cfg = DatabaseConfig {

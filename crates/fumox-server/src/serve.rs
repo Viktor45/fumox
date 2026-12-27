@@ -936,17 +936,40 @@ async fn render_sub(state: &AppState, profile: &Profile) -> Result<Rendered, Err
     // `sub:{profile_id}`, the identifier the cache and the invalidations
     // use: every failure below names it
     let target = format!("sub:{}", profile.id);
-    let members = load_sub_members(state, profile, &target).await?;
+    let mut members = load_sub_members(state, profile, &target).await?;
 
-    // An unrecoverable source error short-circuits to the upstream status
-    // code, not cached
-    if let Some(source) = members
+    // An unrecoverable source error must not take the whole profile down:
+    // disable that source (only it, the other members keep rendering) and
+    // log the decision, then continue with the remaining members. A failed
+    // source row from before this path existed is normalized here too.
+    let mut disabled_sources = std::collections::HashSet::new();
+    let failed_sources: Vec<String> = members
         .iter()
-        .map(|(source, _)| source)
-        .find(|source| source.error_class == Some(ErrorClass::HttpClient))
-    {
-        return Err(upstream_unavailable_reply(state, source).await);
+        .filter(|(source, _)| source.error_class == Some(ErrorClass::HttpClient))
+        .map(|(source, _)| source.id.clone())
+        .collect();
+    for source_id in failed_sources {
+        disabled_sources.insert(source_id.clone());
+        match sources::set_enabled(&state.pool, &source_id, false).await {
+            Ok(true) => tracing::warn!(
+                source = %source_id,
+                profile = %profile.id,
+                "source automatically disabled after fetch failure"
+            ),
+            Ok(false) => tracing::debug!(
+                source = %source_id,
+                profile = %profile.id,
+                "failed source is already gone while disabling it"
+            ),
+            Err(error) => tracing::warn!(
+                source = %source_id,
+                profile = %profile.id,
+                %error,
+                "failed to disable the failed source; skipping it in this render"
+            ),
+        }
     }
+    members.retain(|(source, _)| !disabled_sources.contains(&source.id));
 
     let profile_pipeline = CompiledPipeline::from_json_cached(profile.pipeline.as_ref())
         .map_err(|errors| ErrorReply::corrupted_pipeline(&target, &errors))?;
@@ -2885,11 +2908,26 @@ mod tests {
         assert_eq!(header_str(&headers, "x-fumox-stale"), Some("true"));
     }
 
+    /// An unrecoverable member error disables that source and the profile
+    /// keeps serving the remaining members; the failed source is logged.
     #[tokio::test]
-    async fn http_client_error_returns_upstream_code() {
+    async fn http_client_error_disables_the_source_and_profile_keeps_serving() {
         let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
-        make_profile(&state, "profA0000000", &["srcA0000000"]).await;
+        make_source(&state, "srcB0000000").await;
+        make_profile(&state, "profA0000000", &["srcA0000000", "srcB0000000"]).await;
+        ingest(
+            &state,
+            "srcA0000000",
+            &[entry("a", "fail.example.com", 443)],
+        )
+        .await;
+        ingest(
+            &state,
+            "srcB0000000",
+            &[entry("b", "good.example.com", 443)],
+        )
+        .await;
         fetch_log::insert(
             &state.pool,
             &fetch_log::FetchLogEntry {
@@ -2918,8 +2956,31 @@ mod tests {
         .await
         .unwrap();
 
-        let (status, _, _) = get(router(state), "/sub/profA0000000").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, body) = get(router(state.clone()), "/sub/profA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("good.example.com"), "{body:?}");
+        assert!(
+            !body.contains("fail.example.com"),
+            "the failed source is skipped: {body:?}"
+        );
+        let failed = sources::get(&state.pool, "srcA0000000")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !failed.enabled,
+            "the failed source must be disabled automatically"
+        );
+        let healthy = sources::get(&state.pool, "srcB0000000")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(healthy.enabled, "the healthy member stays enabled");
+
+        // The source stays disabled for the next cold render too
+        let (status, _, body) = get(router(state), "/sub/profA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("good.example.com"), "{body:?}");
     }
 
     /// A cached snapshot must not outlive an unrecoverable upstream error:
@@ -2988,32 +3049,41 @@ mod tests {
         .unwrap();
 
         // This request is in flight on the stale snapshot; the background
-        // re-render must drop the entry
-        let (status, _, _) = get(router(state.clone()), "/sub/profA0000000").await;
+        // re-render disables the failed source and replaces the entry with
+        // the render of the remaining (empty) composition
+        let (status, _, body) = get(router(state.clone()), "/sub/profA0000000").await;
         assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("h1.example.com"),
+            "the stale body is served: {body:?}"
+        );
+        let mut replaced = false;
         for _ in 0..200 {
-            if state
-                .caches
-                .processed_get("sub:profA0000000")
-                .await
-                .is_none()
+            if let Some(now_cached) = state.caches.processed_get("sub:profA0000000").await
+                && !String::from_utf8_lossy(&now_cached.body).contains("h1.example.com")
             {
+                replaced = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(
-            state
-                .caches
-                .processed_get("sub:profA0000000")
-                .await
-                .is_none(),
-            "a failed re-render with an unrecoverable upstream error must drop the entry"
+            replaced,
+            "a re-render with an unrecoverable upstream error must drop the failed source's data"
+        );
+        let failed = sources::get(&state.pool, "srcA0000000")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !failed.enabled,
+            "the failed source must be disabled on the re-render"
         );
 
-        // The next request is the cold path again: the upstream status
-        let (status, _, _) = get(router(state), "/sub/profA0000000").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The next request is the cold path of the remaining composition
+        let (status, _, body) = get(router(state), "/sub/profA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("h1.example.com"), "{body:?}");
     }
 
     /// A source's `limit.count` must cap that source's contribution to
@@ -3788,12 +3858,15 @@ mod tests {
         }
     }
 
-    /// The unrecoverable verdict is the upstream's status code on both
-    /// endpoints: a subscriber that reads the source directly must not be
-    /// served a snapshot the profile endpoint has already given up on.
+    /// `/src` still answers the upstream status for an unrecoverable source;
+    /// `/sub` auto-disables the failed member and keeps serving the rest of
+    /// the composition instead of failing the whole profile.
     #[tokio::test]
-    async fn an_unrecoverable_error_answers_the_upstream_code_on_both_endpoints() {
-        for uri in ["/sub/profA0000000", "/src/srcA0000000"] {
+    async fn an_unrecoverable_error_disables_the_member_on_sub_but_src_keeps_the_upstream_code() {
+        for (uri, expected, disabled) in [
+            ("/sub/profA0000000", StatusCode::OK, true),
+            ("/src/srcA0000000", StatusCode::NOT_FOUND, false),
+        ] {
             let (_dir, state) = test_state().await;
             make_source(&state, "srcA0000000").await;
             make_profile(&state, "profA0000000", &["srcA0000000"]).await;
@@ -3826,8 +3899,19 @@ mod tests {
             .await
             .unwrap();
 
-            let (status, _, _) = get(router(state), uri).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+            let (status, _, body) = get(router(state.clone()), uri).await;
+            assert_eq!(status, expected, "{uri}");
+            if uri.starts_with("/sub/") {
+                assert!(
+                    !body.contains("h1.example.com"),
+                    "the failed member must not be served: {body:?}"
+                );
+            }
+            let source = sources::get(&state.pool, "srcA0000000")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(!source.enabled, disabled, "source state after {uri}");
         }
     }
 

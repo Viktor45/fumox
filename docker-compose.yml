@@ -20,9 +20,12 @@
 #
 # Probe ↔ meow wiring:
 #   - probe reaches the meow-rs REST API at meow:9090 (FUMOX_MEOW__API_ADDR)
-#   - probe renders the T2 batch to /shared/meow/meow.yaml and calls PUT
-#     /configs with that exact path, so BOTH containers mount the meow
-#     volume at the same location (FUMOX_MEOW__CONFIG_PATH=/shared/meow/meow.yaml)
+#   - probe renders the T2 batch to /shared/meow/meow.yaml (the shared volume
+#     keeps the on-disk copy) and calls PUT /configs with the YAML as a
+#     base64 payload: meow-rs v0.31.0 restricts a path reload to its own
+#     home/SAFE_PATHS, which excludes the exchange volume. Both containers
+#     mount the volume at the same location
+#     (FUMOX_MEOW__CONFIG_PATH=/shared/meow/meow.yaml)
 #   - the controller (9090) is reachable only from the probe over the
 #     dedicated `meow` network, deliberately not published to the host,
 #     and answers only to a caller presenting the controller secret

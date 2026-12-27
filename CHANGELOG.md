@@ -171,6 +171,15 @@ are stamped when the batch is published.
 
 ### Fixed
 
+- The T2 tunnel checks work again with meow-rs v0.33.3. Since meow-rs
+  v0.31.0 a `PUT /configs` `path` is confined to the kernel's own home
+  directory or `SAFE_PATHS`, so the reload of the shared exchange file
+  (`/shared/meow/meow.yaml`) was refused with `400 config path escapes the
+  configured safe roots`; every T2 batch was aborted before a single proxy
+  was tunnel-checked. The probe now sends the generated YAML as the
+  request's base64 `payload` (accepted by every meow-rs release Fumox
+  supports), while `meow.config_path` remains the on-disk copy. The
+  wrapper pin also moves to v0.33.3.
 - The proxy browser keeps its filters and its page size while it is
   paged. The filter form sent only the filter fields, so every filter
   change fell back to the default page size, and the `page` parameter of

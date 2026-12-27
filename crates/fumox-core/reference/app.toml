@@ -575,10 +575,15 @@ api_addr = "127.0.0.1:9090"
 # "Authorization: Bearer <token>" header; the probe sends that header on
 # every call
 api_token = ""
-# Путь к конфигу meow-rs, без диапазона: /shared/meow.yaml в типовом
-# docker-compose, подмените, когда раскладка томов иная.
-# meow-rs's own config; /shared/meow.yaml in the typical docker-compose
-# layout, override if your volume layout differs
+# Куда probe пишет сгенерированный Clash-конфиг (копия на диске, права 0640).
+# В PUT /configs YAML уходит как base64 payload: с meow-rs v0.31.0 путь path
+# разрешен только внутри home/SAFE_PATHS ядра. Поставляемый стек Docker Compose
+# переопределяет это на /shared/meow/meow.yaml (FUMOX_MEOW__CONFIG_PATH).
+# Where the probe writes the generated Clash YAML (the on-disk copy, mode 0640).
+# The reload request sends the YAML as a base64 payload: meow-rs v0.31.0
+# restricts a PUT /configs path to the kernel's home/SAFE_PATHS. The shipped
+# Docker Compose stack overrides this to /shared/meow/meow.yaml
+# (FUMOX_MEOW__CONFIG_PATH).
 config_path = "/shared/meow.yaml"
 # Строка, массив строк или строка с запятыми, без диапазона. Каждый адрес —
 # абсолютный http(s)-URL: другая схема и адрес без хоста отвергаются при

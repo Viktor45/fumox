@@ -162,11 +162,14 @@ assert_present() { # assert_present <needle> <file> <label>
 }
 
 count_of() { # count_of <needle> <file>
-    grep -oF -- "$1" "$2" | wc -l | tr -d '[:space:]'
+    { grep -oF -- "$1" "$2" || true; } | wc -l | tr -d '[:space:]'
 }
 
 # a bump reaches every pin, and only the pins
 new_repo bump
+for g in USERGUIDE.md USERGUIDE.ru.md; do
+    count_of "$CUR_VERSION" "$REPO/$g" >"$WORK/guide-before-$g"
+done
 export STUB_ASSETS="$NEW_ASSETS"
 : >"$STUB_FETCHED"
 GITHUB_OUTPUT="$WORK/output" run_script
@@ -200,8 +203,8 @@ done
 [ "$(count_of "$ARM64_SUM" "$REPO/docker/meow/Dockerfile")" -eq 2 ] \
     || fail "the Dockerfile must carry the new arm64 sum in both places"
 
-# The guides: the table cell is the documented default and moves; the
-# prose example of the dispatch input is illustrative and stays.
+# The guides: the table cell is the documented default and moves; prose
+# mentions of the old version (historical notes, examples) stay untouched.
 for g in USERGUIDE.md USERGUIDE.ru.md; do
     row="$(grep "^| \`MEOW_VERSION\`" "$REPO/$g")"
     if ! printf '%s' "$row" | grep -qF "\`$NEW_VERSION\`"; then
@@ -210,8 +213,10 @@ for g in USERGUIDE.md USERGUIDE.ru.md; do
     if printf '%s' "$row" | grep -qF "$CUR_VERSION"; then
         fail "$g: the table row still documents the old version"
     fi
-    [ "$(count_of "$CUR_VERSION" "$REPO/$g")" -eq 1 ] \
-        || fail "$g: only the prose example should still name the old version"
+    before="$(cat "$WORK/guide-before-$g")"
+    after="$(count_of "$CUR_VERSION" "$REPO/$g")"
+    [ "$after" -eq "$((before - 1))" ] \
+        || fail "$g: only the MEOW_VERSION table row should stop naming the old version (before=$before after=$after)"
 done
 note "a bump rewrites all five files, the header example, and only the table cell in the guides"
 

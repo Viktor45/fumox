@@ -37,19 +37,19 @@
 # the build context is THIS directory, docker/meow:
 #
 #   docker build \
-#     --build-arg MEOW_VERSION=v0.30.0 \
-#     --build-arg MEOW_SHA256_AMD64=6866502ee06dc4683d2a5fa607bb9598599d20769b2fdc80837ae80c5b7d238a \
-#     --build-arg MEOW_SHA256_ARM64=06c5eb192e819a777a9ac1cd104978828dd682080effd9cc081dd988b9134d0c \
+#     --build-arg MEOW_VERSION=v0.33.3 \
+#     --build-arg MEOW_SHA256_AMD64=3d1f5062520fc777c714b9373924a3272107ec839e891615cad644b6df9ea20b \
+#     --build-arg MEOW_SHA256_ARM64=fdc68a0804c4d40528629b36087791bcb797a2d773318a1354d76f1035bf1a70 \
 #     -t fumox-meow \
 #     -f docker/meow/Dockerfile docker/meow
 #
 # Multi-arch: BuildKit supplies TARGETARCH (linux/amd64, linux/arm64)
 
-ARG MEOW_VERSION=v0.30.0
+ARG MEOW_VERSION=v0.33.3
 # sha256 of meow-<version>-<target>.tar.gz, as published in the release's
 # checksum file; bump together with MEOW_VERSION
-ARG MEOW_SHA256_AMD64=6866502ee06dc4683d2a5fa607bb9598599d20769b2fdc80837ae80c5b7d238a
-ARG MEOW_SHA256_ARM64=06c5eb192e819a777a9ac1cd104978828dd682080effd9cc081dd988b9134d0c
+ARG MEOW_SHA256_AMD64=3d1f5062520fc777c714b9373924a3272107ec839e891615cad644b6df9ea20b
+ARG MEOW_SHA256_ARM64=fdc68a0804c4d40528629b36087791bcb797a2d773318a1354d76f1035bf1a70
 
 # alpine:3.24 pinned by digest, the same multi-arch index the fumox image
 # pins; bump the pin deliberately, together with security updates
@@ -122,8 +122,8 @@ RUN apk upgrade -U --no-cache \
         tini \
     && rm -rf /var/cache/apk/* \
     # The gid is shared with the fumox image (999), the uid is not: the
-    # proxy kernel reads the generated config through the group and must
-    # not be able to open the SQLite database, which the probe writes under
+    # shared group owns the exchange volume, while the kernel must not be
+    # able to open the SQLite database, which the probe writes under
     # uid 999. The uid and the gid are pinned, not allocated, so the two
     # images agree on them no matter what the base image ships.
     # Alpine's base image gives gid 999 to the `ping` group, so it is
@@ -135,11 +135,11 @@ RUN apk upgrade -U --no-cache \
     && adduser --system --uid 998 --ingroup meow --home /etc/meow --shell /sbin/nologin meow \
     && mkdir -p /etc/meow \
     # The exchange volume root, shared with the probe: group-writable, so
-    # the probe can write the generated config and the kernel can read it,
-    # whichever of the two creates the volume first. The files inside are
-    # 0640 (owner and group only), the directory itself hides everything
-    # else. The 1777 of the old layout is gone: it let every user on the
-    # host write into the kernel's configuration
+    # the probe can write the generated config, whichever of the two
+    # creates the volume first. The files inside are 0640 (owner and group
+    # only), the directory itself hides everything else. The 1777 of the
+    # old layout is gone: it let every user on the host write into the
+    # kernel's configuration
     && mkdir -p /shared/meow \
     && chown meow:meow /shared/meow \
     && chmod 0770 /shared/meow \

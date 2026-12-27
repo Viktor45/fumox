@@ -1,8 +1,9 @@
 //! Clash (mihomo) YAML generation for T2 batches.
 //!
-//! The probe writes this config to `meow.config_path` and asks meow-rs to
-//! reload it via `PUT /configs`; every proxy is then delay-tested through a
-//! real tunnel. Proxy names are `fumox-{id}` so results map back to DB rows
+//! The probe writes this config to `meow.config_path` as the on-disk copy
+//! and reloads meow-rs via `PUT /configs`, sending the same document as a
+//! base64 `payload`; every proxy is then delay-tested through a real
+//! tunnel. Proxy names are `fumox-{id}` so results map back to DB rows
 //! unambiguously.
 
 use fumox_core::formats::clash::entry_to_clash_named;

@@ -525,10 +525,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 /// address space would carry the bearer token to the internet. The vetting
 /// repeats before every tunnel batch ([`run_t2_tunnel_batch`]), so a name
 /// that starts resolving into public space mid-run stops the batches
-/// instead of leaking. The config path is where meow-rs reads its own
-/// configuration from: it has to be absolute and its directory has to
-/// exist, or the batch fails on every cycle with a write error instead of
-/// a clear startup message.
+/// instead of leaking. The config path is where the probe keeps the
+/// on-disk copy of meow-rs' generated configuration: it has to be absolute
+/// and its directory has to exist, or the batch fails on every cycle with a
+/// write error instead of a clear startup message.
 async fn start_daemon(loaded: fumox_core::config::LoadedConfig) -> anyhow::Result<Context> {
     let config = loaded.config;
 
@@ -566,15 +566,15 @@ async fn start_daemon(loaded: fumox_core::config::LoadedConfig) -> anyhow::Resul
     Ok(ctx)
 }
 
-/// Check the path the probe writes meow-rs' configuration to: the engine
-/// resolves it in its own filesystem, so a relative path is meaningless
-/// there even though the probe could write it. The parent directory is
-/// created here, so an unwritable location is reported at startup instead
-/// of on every cycle.
+/// Check the path the probe writes meow-rs' configuration copy to: the
+/// probe resolves it in its own filesystem, so an absolute path keeps the
+/// on-disk copy independent of the process working directory. The parent
+/// directory is created here, so an unwritable location is reported at
+/// startup instead of on every cycle.
 fn validate_meow_config_path(path: &std::path::Path) -> anyhow::Result<()> {
     if !path.is_absolute() {
         anyhow::bail!(
-            "meow.config_path {} is not absolute: the engine resolves the path in its own \
+            "meow.config_path {} is not absolute: the probe resolves the path in its own \
              filesystem",
             path.display()
         );
@@ -1938,7 +1938,7 @@ async fn load_engine_batch(
     let mut generated = prepare_engine_config(ctx, batch, pins, lane)
         .await
         .map_err(EngineLoad::Prepare)?;
-    let mut reload = ctx.meow.reload_config(&ctx.config.meow.config_path).await;
+    let mut reload = ctx.meow.reload_config(&generated.yaml).await;
     if let Err(error) = &reload
         && ctx.meow_document_has_secret.load(Ordering::Relaxed)
         && meow::is_secret_mismatch(error)
@@ -1950,7 +1950,7 @@ async fn load_engine_batch(
         generated = prepare_engine_config(ctx, batch, pins, lane)
             .await
             .map_err(EngineLoad::Prepare)?;
-        reload = ctx.meow.reload_config(&ctx.config.meow.config_path).await;
+        reload = ctx.meow.reload_config(&generated.yaml).await;
     }
     reload.map(|()| generated).map_err(EngineLoad::Reload)
 }
@@ -2743,7 +2743,7 @@ struct T2Outcome {
 }
 
 /// Write the generated Clash YAML of one meow-rs batch (a T2 batch or a
-/// quarantine revival batch) to `meow.config_path`.
+/// quarantine revival batch) to `meow.config_path`, the on-disk copy.
 ///
 /// The YAML carries every proxy credential in plain text (same exposure
 /// as the SQLite database) and the controller secret (the kernel refuses a
@@ -2754,12 +2754,16 @@ struct T2Outcome {
 /// name cannot be written through, mode 0640 set via `fchmod` on the
 /// open descriptor (a umask can only make it stricter, and the file is
 /// never briefly readable), fsynced, then renamed onto the target so the
-/// engine reads either the old or the new config, never a half-written
+/// file is always either the old or the new config, never a half-written
 /// one. The rename does not follow a symlink either, it replaces it.
 ///
 /// 0640, not 0600: the file lives in a volume shared with the meow-rs
 /// container, which runs under a different uid (the proxy kernel gets no
-/// access to the database) and reads the config through the shared group.
+/// access to the database). The engine receives the same document as the
+/// base64 `payload` of `PUT /configs`, not by reading this path: meow-rs
+/// v0.31.0 limits a reload `path` to its own home/`SAFE_PATHS`, and this
+/// exchange file is outside both. The file stays as the persistent copy
+/// for inspection and for older tooling.
 ///
 /// On a platform without POSIX modes there is no `fchmod` equivalent: the
 /// file is created exclusively and renamed into place, and access is
@@ -2931,10 +2935,11 @@ fn engine_records(
 }
 
 /// Prepare the engine configuration of one batch: generate the Clash YAML
-/// (with the `IN-PORT` pins of [`speed_plan`]) and write it to
-/// `meow.config_path`. A failure here means the engine never sees the
-/// batch; the callers treat it like a failed reload (rows journaled
-/// unverified, never charged, and the T2 lanes back off).
+/// (with the `IN-PORT` pins of [`speed_plan`]), write the on-disk copy to
+/// `meow.config_path`, and return the document the caller reloads as the
+/// base64 `payload` of `PUT /configs`. A failure here means the engine
+/// never sees the batch; the callers treat it like a failed reload (rows
+/// journaled unverified, never charged, and the T2 lanes back off).
 ///
 /// The document repeats the controller secret (`[meow].api_token`): the
 /// kernel refuses a reload that adds, changes or removes the YAML secret

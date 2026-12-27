@@ -4,8 +4,10 @@
 # FUMOX_MEOW__API_BIND and FUMOX_MEOW__API_TOKEN; the rendered copy holds
 # the controller secret, which is why it never touches a disk
 # meow-rs runs headless here: fumox-probe generates the real proxy list,
-# writes it to the shared exchange volume and hot-reloads it via
-# `PUT /configs`. The external-controller is NOT hot-swappable on reload,
+# writes the on-disk copy to the shared exchange volume and hot-reloads the
+# kernel via `PUT /configs`, sending the YAML as the request's base64
+# `payload` (meow-rs v0.31.0 restricts a path reload to its own
+# home/SAFE_PATHS). The external-controller is NOT hot-swappable on reload,
 # so the API (and its secret) stay up across every probe-driven reload.
 #
 # `listeners:` is a STARTUP SNAPSHOT in meow-rs v0.29.0: a `PUT /configs`

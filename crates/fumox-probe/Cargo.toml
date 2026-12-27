@@ -27,6 +27,9 @@ tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rand = { workspace = true }
 futures-util = { workspace = true }
+# The `PUT /configs` reload body: meow-rs takes the generated YAML as a
+# base64 `payload`, not as a filesystem path outside its safe roots.
+base64 = { workspace = true }
 # `O_NOFOLLOW` for the meow config file: the constant is platform-specific.
 libc = { workspace = true }
 

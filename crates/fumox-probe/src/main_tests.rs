@@ -1212,6 +1212,16 @@ async fn closed_loopback_port() -> u16 {
     panic!("no closed loopback port in 10 draws");
 }
 
+/// Decode the base64 `payload` of a `PUT /configs` request body.
+fn reload_document(body: &serde_json::Value) -> Option<String> {
+    use base64::Engine as _;
+    let encoded = body.get("payload")?.as_str()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// Bind and serve a mock app on an ephemeral loopback port; the address
 /// string is the `meow.api_addr` of the test config.
 async fn spawn_mock(app: Router) -> String {
@@ -1431,8 +1441,7 @@ async fn a_reload_that_keeps_the_controller_secret_is_accepted() {
             put(move |Json(body): Json<serde_json::Value>| {
                 let live_secret = live_secret.clone();
                 async move {
-                    let path = body["path"].as_str().unwrap_or_default().to_string();
-                    let Ok(text) = std::fs::read_to_string(&path) else {
+                    let Some(text) = reload_document(&body) else {
                         return (
                             axum::http::StatusCode::BAD_REQUEST,
                             Json(serde_json::json!({"message":"unreadable config"})),
@@ -1502,8 +1511,7 @@ async fn a_kernel_without_a_yaml_secret_is_served_by_the_document_without_one() 
         .route(
             "/configs",
             put(|Json(body): Json<serde_json::Value>| async move {
-                let path = body["path"].as_str().unwrap_or_default().to_string();
-                let Ok(text) = std::fs::read_to_string(&path) else {
+                let Some(text) = reload_document(&body) else {
                     return (
                         axum::http::StatusCode::BAD_REQUEST,
                         Json(serde_json::json!({"message":"unreadable config"})),
@@ -2356,11 +2364,11 @@ async fn a_refused_target_is_counted_as_a_refusal_not_an_engine_fault() {
     assert_eq!(row.fail_count, 1);
 }
 
-/// The engine resolves `meow.config_path` in its own filesystem, so a
-/// relative path is meaningless to it: every batch would fail engine-side
-/// with a "file not found". The path is vetted at startup instead, and
-/// the directory it names is created there, so an unwritable location is
-/// a startup message and not a per-cycle write error.
+/// The probe resolves `meow.config_path` in its own filesystem, so a
+/// relative path would depend on the process working directory: the path
+/// is vetted at startup instead, and the directory it names is created
+/// there, so an unwritable location is a startup message and not a
+/// per-cycle write error.
 #[test]
 fn a_relative_meow_config_path_is_refused_at_startup() {
     let error = validate_meow_config_path(std::path::Path::new("relative/meow.yaml"))
@@ -2466,7 +2474,7 @@ async fn a_failing_lane_does_not_cancel_the_cycle() {
 }
 
 /// The config is written to a temporary file in the target directory and
-/// renamed onto the target: the engine reads either the old or the new
+/// renamed onto the target: the file is always either the old or the new
 /// config, and no temporary file stays behind.
 #[tokio::test]
 async fn the_meow_config_is_renamed_into_place_inside_its_directory() {
@@ -3326,8 +3334,8 @@ async fn an_aborted_cycle_still_charges_the_tunnel_failures() {
 }
 
 /// A minimal probe configuration for the entry-point tests: its own
-/// database, an absolute meow-rs config path (the daemon refuses a relative
-/// one at startup) and a loopback controller nothing listens on.
+/// database, an absolute on-disk meow config path (the daemon refuses a
+/// relative one at startup) and a loopback controller nothing listens on.
 fn write_entry_point_config(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("probe.toml");
     std::fs::write(

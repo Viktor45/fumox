@@ -617,10 +617,21 @@ impl MeowClient {
 
     /// `PUT /configs`, hot-reload the generated Clash YAML without
     /// restarting the meow-rs process.
-    pub async fn reload_config(&self, path: &std::path::Path) -> Result<(), String> {
+    ///
+    /// The document travels as a base64 `payload`, not as a filesystem
+    /// `path`: since meow-rs v0.31.0 a `path` reload is refused unless it
+    /// lives under the kernel's own home or `SAFE_PATHS` ("config path
+    /// escapes the configured safe roots"), while the Fumox exchange file
+    /// sits on a shared volume outside both. The `payload` form is accepted
+    /// by every release that supports the controller API and carries the
+    /// exact document already in memory, so no filesystem trust on the
+    /// kernel side is needed.
+    pub async fn reload_config(&self, yaml: &str) -> Result<(), String> {
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::STANDARD.encode(yaml.as_bytes());
         let response = self
             .auth(self.http.put(format!("{}/configs", self.base_url)))
-            .json(&serde_json::json!({ "path": path.to_string_lossy() }))
+            .json(&serde_json::json!({ "payload": payload }))
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -833,7 +844,10 @@ mod tests {
 
         assert_eq!(client.ping().await.unwrap(), "mock-0.20");
 
-        client.reload_config(&config.config_path).await.unwrap();
+        client
+            .reload_config("proxies: []\nrules: []\n")
+            .await
+            .unwrap();
         assert_eq!(reloads.load(Ordering::SeqCst), 1);
 
         match client
@@ -983,7 +997,10 @@ mod tests {
 
         let client = MeowClient::new(&config).unwrap();
         client.ping().await.unwrap();
-        client.reload_config(&config.config_path).await.unwrap();
+        client
+            .reload_config("proxies: []\nrules: []\n")
+            .await
+            .unwrap();
         assert!(matches!(
             client
                 .check_delay("fumox-1", "https://www.gstatic.com/generate_204")
@@ -1030,7 +1047,12 @@ mod tests {
         };
         let client = MeowClient::new(&config).unwrap();
         assert!(client.ping().await.is_err());
-        assert!(client.reload_config(&config.config_path).await.is_err());
+        assert!(
+            client
+                .reload_config("proxies: []\nrules: []\n")
+                .await
+                .is_err()
+        );
         assert!(matches!(
             client
                 .check_delay("fumox-1", "http://cp.cloudflare.com")
@@ -1522,10 +1544,47 @@ mod tests {
         let addr = spawn_mock(app).await;
         let client = MeowClient::new(&meow_config(&addr, "")).unwrap();
         let error = client
-            .reload_config(std::path::Path::new("/tmp/fumox-meow.yaml"))
+            .reload_config("proxies: []\nrules: []\n")
             .await
             .expect_err("an oversized body must be rejected");
         assert!(error.contains("exceeds the"), "{error}");
+    }
+
+    /// A reload sends the generated YAML as a base64 `payload` and never as
+    /// a filesystem `path`: meow-rs v0.31.0 restricts a `path` reload to its
+    /// own home/SAFE_PATHS, which rejects the shared exchange file
+    /// (`/shared/meow/meow.yaml`) with "config path escapes the configured
+    /// safe roots". The payload form is accepted by every release.
+    #[tokio::test]
+    async fn a_reload_sends_the_document_as_a_base64_payload() {
+        use base64::Engine as _;
+        let seen: Arc<std::sync::Mutex<Option<serde_json::Value>>> = Arc::default();
+        let capture = seen.clone();
+        let app = Router::new().route(
+            "/configs",
+            put(move |Json(body): Json<serde_json::Value>| {
+                let capture = capture.clone();
+                async move {
+                    *capture.lock().unwrap() = Some(body);
+                    Json(serde_json::json!({}))
+                }
+            }),
+        );
+        let addr = spawn_mock(app).await;
+        let client = MeowClient::new(&meow_config(&addr, "")).unwrap();
+        let yaml = "proxies:\n- name: fumox-1\n  type: vless\nrules:\n- MATCH,DIRECT\n";
+        client.reload_config(yaml).await.unwrap();
+
+        let body = seen.lock().unwrap().clone().expect("reload body");
+        assert!(
+            body.get("path").is_none(),
+            "a path reload is refused by meow-rs v0.31.0 outside its safe roots"
+        );
+        let encoded = body["payload"].as_str().expect("payload string");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("payload must be valid base64");
+        assert_eq!(String::from_utf8(decoded).unwrap(), yaml);
     }
 
     /// Only a verdict about the proxy may be charged to it: 503 and 504

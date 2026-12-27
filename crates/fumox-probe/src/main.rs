@@ -493,12 +493,43 @@ async fn persist_meow_backoff(pool: &DbPool, retry_at: i64, backoff_secs: i64) {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse()).await
+}
+
+/// The entry point behind the `#[tokio::main]` wrapper: the runtime and
+/// the command line are `main`'s, the startup is [`start_daemon`]'s and the
+/// scheduling loop is [`schedule_cycles`]'s. A `--print-config` run returns
+/// right here, exactly as it did from `main`.
+async fn run(cli: Cli) -> anyhow::Result<()> {
     let Some(loaded) =
         fumox_core::bootstrap::load_or_print(cli.config.as_deref(), cli.print_config)?
     else {
         return Ok(());
     };
+    let ctx = Arc::new(start_daemon(loaded).await?);
+
+    tokio::select! {
+        result = schedule_cycles(ctx) => result?,
+        result = shutdown_signal() => result?,
+    }
+
+    tracing::info!("shutdown complete");
+    Ok(())
+}
+
+/// Everything that has to hold before the first cycle: tracing is up, the
+/// resolved configuration is reported, the database is open and the shared
+/// context is built.
+///
+/// The controller address is vetted here: a name that resolves into public
+/// address space would carry the bearer token to the internet. The vetting
+/// repeats before every tunnel batch ([`run_t2_tunnel_batch`]), so a name
+/// that starts resolving into public space mid-run stops the batches
+/// instead of leaking. The config path is where meow-rs reads its own
+/// configuration from: it has to be absolute and its directory has to
+/// exist, or the batch fails on every cycle with a write error instead of
+/// a clear startup message.
+async fn start_daemon(loaded: fumox_core::config::LoadedConfig) -> anyhow::Result<Context> {
     let config = loaded.config;
 
     fumox_core::logging::init_tracing(config.log.probe);
@@ -524,33 +555,15 @@ async fn main() -> anyhow::Result<()> {
         "fumox-probe started"
     );
 
-    let ctx = Arc::new(
-        Context::new(config, pool)
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?,
-    );
-    // The controller address is vetted before the first cycle: a name that
-    // resolves into public address space would carry the bearer token to
-    // the internet. The vetting repeats before every tunnel batch
-    // (`run_t2_tunnel_batch`), so a name that starts resolving into public
-    // space mid-run stops the batches instead of leaking
+    let ctx = Context::new(config, pool)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
     ctx.meow
         .verify_address(ctx.config.ssrf_dns_timeout())
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    // The config path is where meow-rs reads its own configuration from:
-    // it has to be absolute and its directory has to exist, or the batch
-    // fails on every cycle with a write error instead of a clear startup
-    // message
     validate_meow_config_path(&ctx.config.meow.config_path)?;
-
-    tokio::select! {
-        result = run(ctx) => result?,
-        result = shutdown_signal() => result?,
-    }
-
-    tracing::info!("shutdown complete");
-    Ok(())
+    Ok(ctx)
 }
 
 /// Check the path the probe writes meow-rs' configuration to: the engine
@@ -580,7 +593,7 @@ fn validate_meow_config_path(path: &std::path::Path) -> anyhow::Result<()> {
 /// Main scheduling loop: heartbeat and retention on their own timers,
 /// probe cycles on the configured period. Errors are logged, never fatal:
 /// a bad cycle must not take down the daemon.
-async fn run(ctx: Arc<Context>) -> anyhow::Result<()> {
+async fn schedule_cycles(ctx: Arc<Context>) -> anyhow::Result<()> {
     tokio::spawn(heartbeat_loop(ctx.clone()));
     tokio::spawn(retention_loop(ctx.clone()));
 
@@ -590,18 +603,22 @@ async fn run(ctx: Arc<Context>) -> anyhow::Result<()> {
 
     loop {
         ticker.tick().await;
-        // The cycle gets the period as its deadline: two overlapping
-        // cycles would charge the same rows twice. Lanes stop at 75% of
-        // the period (see [`CycleBudget`]); this is the hard backstop for
-        // a hung lane
-        match tokio::time::timeout(period, run_cycle(ctx.clone())).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::error!(%error, "probe cycle failed"),
-            Err(_) => tracing::error!(
-                period_secs = period.as_secs(),
-                "probe cycle exceeded its period and was aborted"
-            ),
-        }
+        run_cycle_within(ctx.clone(), period).await;
+    }
+}
+
+/// One cycle under the period deadline: two overlapping cycles would charge
+/// the same rows twice. Lanes stop at 75% of the period (see
+/// [`CycleBudget`]); this is the hard backstop for a hung lane. A cycle
+/// that failed or ran over is logged, never fatal.
+async fn run_cycle_within(ctx: Arc<Context>, period: Duration) {
+    match tokio::time::timeout(period, run_cycle(ctx)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::error!(%error, "probe cycle failed"),
+        Err(_) => tracing::error!(
+            period_secs = period.as_secs(),
+            "probe cycle exceeded its period and was aborted"
+        ),
     }
 }
 
@@ -1125,6 +1142,17 @@ async fn vet_target_addrs(ctx: &Context, host: &str) -> Result<Vec<std::net::IpA
 /// (5 s by default); concurrency is bounded by `probe.concurrency`, the
 /// same budget the checks themselves run under.
 async fn vet_hosts(ctx: &Arc<Context>, hosts: &[String], cache: &CycleVet) -> Vec<VetVerdict> {
+    let (unique, rows) = dedupe_hosts(hosts);
+    let mut verdicts = cached_verdicts(&unique, cache);
+    let pending = pending_hosts(&unique, &verdicts);
+    join_vet_tasks(spawn_vet_tasks(ctx, pending), &unique, cache, &mut verdicts).await;
+    rows.into_iter()
+        .map(|index| verdict_of(verdicts[index].as_deref()))
+        .collect()
+}
+
+/// The distinct hosts of a feed, and the index each input row names.
+fn dedupe_hosts(hosts: &[String]) -> (Vec<String>, Vec<usize>) {
     let mut unique: Vec<String> = Vec::with_capacity(hosts.len());
     let mut positions: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut rows: Vec<usize> = Vec::with_capacity(hosts.len());
@@ -1135,55 +1163,85 @@ async fn vet_hosts(ctx: &Arc<Context>, hosts: &[String], cache: &CycleVet) -> Ve
         });
         rows.push(index);
     }
+    (unique, rows)
+}
 
-    let mut pending: Vec<(usize, String)> = Vec::new();
-    let mut verdicts: Vec<Option<std::sync::Arc<VetVerdict>>> =
-        (0..unique.len()).map(|_| None).collect();
-    for (index, host) in unique.iter().enumerate() {
-        match cache.get(host) {
-            Some(verdict) => verdicts[index] = Some(verdict),
-            None => pending.push((index, host.clone())),
-        }
-    }
+/// The verdicts the cycle already holds, one per distinct host.
+fn cached_verdicts(unique: &[String], cache: &CycleVet) -> Vec<Option<std::sync::Arc<VetVerdict>>> {
+    unique.iter().map(|host| cache.get(host)).collect()
+}
 
-    if !pending.is_empty() {
-        let semaphore = Arc::new(Semaphore::new(ctx.config.probe.concurrency.max(1)));
-        let mut tasks = tokio::task::JoinSet::new();
-        for (index, host) in pending {
-            let (ctx, semaphore) = (ctx.clone(), semaphore.clone());
-            tasks.spawn(async move {
-                let _permit = match semaphore.acquire_owned().await {
-                    Ok(permit) => permit,
-                    // Structurally impossible: the semaphore lives in this
-                    // scope and cannot close before the join loop below
-                    Err(_) => return (index, Err("vetting lane closed".to_string())),
-                };
-                (index, vet_target_addrs(&ctx, &host).await)
-            });
-        }
-        while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok((index, verdict)) => {
-                    let verdict = std::sync::Arc::new(verdict);
-                    cache.put(&unique[index], verdict.clone());
-                    verdicts[index] = Some(verdict);
-                }
-                Err(error) => tracing::warn!(%error, "vetting task panicked"),
-            }
-        }
-    }
-
-    rows.into_iter()
-        .map(|index| {
-            // A panicked task leaves a hole; refusing the target keeps the
-            // row on the ordinary fail ladder instead of buffering it
-            match verdicts[index].as_deref() {
-                Some(Ok(addrs)) => Ok(addrs.clone()),
-                Some(Err(reason)) => Err(reason.clone()),
-                None => Err("vetting task panicked".to_string()),
-            }
-        })
+/// The hosts the cycle has no verdict for yet, with their index.
+fn pending_hosts(
+    unique: &[String],
+    verdicts: &[Option<std::sync::Arc<VetVerdict>>],
+) -> Vec<(usize, String)> {
+    unique
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| verdicts[*index].is_none())
+        .map(|(index, host)| (index, host.clone()))
         .collect()
+}
+
+/// One vetting task per host still to resolve, under the cycle's
+/// concurrency budget.
+fn spawn_vet_tasks(
+    ctx: &Arc<Context>,
+    pending: Vec<(usize, String)>,
+) -> tokio::task::JoinSet<(usize, VetVerdict)> {
+    let semaphore = Arc::new(Semaphore::new(ctx.config.probe.concurrency.max(1)));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, host) in pending {
+        tasks.spawn(vet_one_host(ctx.clone(), semaphore.clone(), index, host));
+    }
+    tasks
+}
+
+/// The verdict of one host, once the budget lets it run.
+async fn vet_one_host(
+    ctx: Arc<Context>,
+    semaphore: Arc<Semaphore>,
+    index: usize,
+    host: String,
+) -> (usize, VetVerdict) {
+    let _permit = match semaphore.acquire_owned().await {
+        Ok(permit) => permit,
+        // Structurally impossible: every task holds its own handle on the
+        // semaphore, and nobody closes it
+        Err(_) => return (index, Err("vetting lane closed".to_string())),
+    };
+    (index, vet_target_addrs(&ctx, &host).await)
+}
+
+/// Join the vetting tasks: each verdict is cached for the rest of the
+/// cycle and fills its host's slot.
+async fn join_vet_tasks(
+    mut tasks: tokio::task::JoinSet<(usize, VetVerdict)>,
+    unique: &[String],
+    cache: &CycleVet,
+    verdicts: &mut [Option<std::sync::Arc<VetVerdict>>],
+) {
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((index, verdict)) => {
+                let verdict = std::sync::Arc::new(verdict);
+                cache.put(&unique[index], verdict.clone());
+                verdicts[index] = Some(verdict);
+            }
+            Err(error) => tracing::warn!(%error, "vetting task panicked"),
+        }
+    }
+}
+
+/// The verdict one row sees. A panicked task leaves a hole; refusing the
+/// target keeps the row on the ordinary fail ladder instead of buffering it.
+fn verdict_of(verdict: Option<&VetVerdict>) -> VetVerdict {
+    match verdict {
+        Some(Ok(addrs)) => Ok(addrs.clone()),
+        Some(Err(reason)) => Err(reason.clone()),
+        None => Err("vetting task panicked".to_string()),
+    }
 }
 
 /// A vet-refused target is a *failed check*, not a skip: the policy blocks
@@ -1700,43 +1758,21 @@ async fn run_tunnel_reload(
     cycle: Arc<Cycle>,
     lane: TunnelLane,
 ) -> anyhow::Result<TunnelOutcome> {
-    let mut generated = match prepare_engine_config(&ctx, &batch, pins, lane).await {
+    let generated = match load_engine_batch(&ctx, &batch, pins, lane).await {
         Ok(generated) => generated,
-        Err(error) => return Ok(fail_tunnel_batch_prepare(&ctx, batch, error).await),
+        Err(EngineLoad::Prepare(error)) => {
+            return Ok(fail_tunnel_batch_prepare(&ctx, batch, error).await);
+        }
+        Err(EngineLoad::Reload(error)) => {
+            return split_or_abort_reload(ctx, batch, pins, cycle, lane, error).await;
+        }
     };
-    let mut reload = ctx.meow.reload_config(&ctx.config.meow.config_path).await;
-    if let Err(error) = &reload
-        && ctx.meow_document_has_secret.load(Ordering::Relaxed)
-        && meow::is_secret_mismatch(error)
-    {
-        // The kernel runs on a YAML secret the probe does not know (a
-        // kernel started with `--secret` has an empty one): the document
-        // has to leave the key out. The answer is remembered, so the next
-        // batches do not pay for the refusal.
-        tracing::info!(
-            "the engine runs on a different controller secret, the generated config leaves it out"
-        );
-        ctx.meow_document_has_secret.store(false, Ordering::Relaxed);
-        generated = match prepare_engine_config(&ctx, &batch, pins, lane).await {
-            Ok(generated) => generated,
-            Err(error) => return Ok(fail_tunnel_batch_prepare(&ctx, batch, error).await),
-        };
-        reload = ctx.meow.reload_config(&ctx.config.meow.config_path).await;
-    }
-    if let Err(error) = reload {
-        return split_or_abort_reload(ctx, batch, pins, cycle, lane, error).await;
-    }
     let included = generated.included;
     // The lanes the speed plan rendered; a lane whose delay check fails
     // simply goes unused this cycle
     let speed_lanes: std::collections::HashMap<i64, u16> =
         generated.speed_lanes.into_iter().collect();
-    if !speed_lanes.is_empty() {
-        tracing::debug!(
-            lanes = speed_lanes.len(),
-            "speed measurement listeners rendered into the batch config"
-        );
-    }
+    log_speed_lanes(&speed_lanes);
 
     stamp_reload_success(&ctx).await;
 
@@ -1764,48 +1800,12 @@ async fn run_tunnel_reload(
     // the cycle future: the scheduler's hard timeout drops that future, and
     // a dropped future left the checks' journal rows without their
     // fail-budget charge, while the successes were already applied by the
-    // tasks themselves. The settle also runs before the classification,
-    // whose engine liveness ping can take seconds
-    let tail = tokio::spawn(async move {
-        let (checked, aborted, deferred, judged) = collect_tunnel_results(tasks).await;
-        // The batch is over: charge the failed tunnels (or not, when the
-        // test endpoint is the suspect), the way the lane's ladder reads them
-        match lane {
-            TunnelLane::T2 {
-                fail_limit,
-                min_secs,
-                spread_secs,
-            } => {
-                settle_t2_failures(
-                    &ctx,
-                    &state.verdicts,
-                    &state.test_url,
-                    fail_limit,
-                    min_secs,
-                    spread_secs,
-                )
-                .await;
-            }
-            TunnelLane::Revival => {
-                settle_revival_failures(&ctx, &state.verdicts, &state.test_url).await
-            }
-        }
-        classify_unavailable_outcomes(&ctx, &state).await;
-        (
-            checked,
-            aborted,
-            deferred,
-            judged,
-            state.engine_faults.load(Ordering::Relaxed),
-        )
+    // tasks themselves
+    let tail = tokio::spawn(tunnel_batch_tail(ctx, state, lane, tasks));
+    let (checked, aborted, deferred, judged, engine_faults) = tail.await.unwrap_or_else(|error| {
+        tracing::error!(%error, "the tunnel batch tail did not finish; its failed checks are not charged");
+        (0, 0, 0, Vec::new(), 0)
     });
-    let (checked, aborted, deferred, judged, engine_faults) = match tail.await {
-        Ok(counts) => counts,
-        Err(error) => {
-            tracing::error!(%error, "the tunnel batch tail did not finish; its failed checks are not charged");
-            (0, 0, 0, Vec::new(), 0)
-        }
-    };
     let mut claimed = skipped_ids;
     claimed.extend(judged);
     Ok(TunnelOutcome {
@@ -1817,6 +1817,101 @@ async fn run_tunnel_reload(
         deferred,
         claimed,
     })
+}
+
+/// Why the engine config of a batch could not be put into the engine.
+enum EngineLoad {
+    /// The document could not be generated or written, so the engine never
+    /// saw the batch at all (see [`fail_tunnel_batch_prepare`]).
+    Prepare(anyhow::Error),
+    /// The engine refused the reload (see [`split_or_abort_reload`]).
+    Reload(String),
+}
+
+/// Generate the engine config of one (sub-)batch and put it into the
+/// engine. A kernel that runs on a controller secret the probe does not
+/// know refuses the document that repeats it (a kernel started with
+/// `--secret` has an empty one), so the reload is retried once with a
+/// document that leaves the key out. The answer is remembered, so the next
+/// batches do not pay for the refusal.
+async fn load_engine_batch(
+    ctx: &Context,
+    batch: &[proxies::ProxyRow],
+    pins: &std::collections::HashMap<String, std::net::IpAddr>,
+    lane: TunnelLane,
+) -> Result<clash::GeneratedBatch, EngineLoad> {
+    let mut generated = prepare_engine_config(ctx, batch, pins, lane)
+        .await
+        .map_err(EngineLoad::Prepare)?;
+    let mut reload = ctx.meow.reload_config(&ctx.config.meow.config_path).await;
+    if let Err(error) = &reload
+        && ctx.meow_document_has_secret.load(Ordering::Relaxed)
+        && meow::is_secret_mismatch(error)
+    {
+        tracing::info!(
+            "the engine runs on a different controller secret, the generated config leaves it out"
+        );
+        ctx.meow_document_has_secret.store(false, Ordering::Relaxed);
+        generated = prepare_engine_config(ctx, batch, pins, lane)
+            .await
+            .map_err(EngineLoad::Prepare)?;
+        reload = ctx.meow.reload_config(&ctx.config.meow.config_path).await;
+    }
+    reload.map(|()| generated).map_err(EngineLoad::Reload)
+}
+
+/// Note the speed measurement listeners rendered into the batch config.
+fn log_speed_lanes(speed_lanes: &std::collections::HashMap<i64, u16>) {
+    if speed_lanes.is_empty() {
+        return;
+    }
+    tracing::debug!(
+        lanes = speed_lanes.len(),
+        "speed measurement listeners rendered into the batch config"
+    );
+}
+
+/// The detached tail of a tunnel batch: join the checks, charge the
+/// failures the way the lane's ladder reads them, then classify the rows
+/// the engine never judged. The settle runs before the classification,
+/// whose engine liveness ping can take seconds.
+async fn tunnel_batch_tail(
+    ctx: Arc<Context>,
+    state: BatchState,
+    lane: TunnelLane,
+    tasks: tokio::task::JoinSet<TunnelTask>,
+) -> (usize, usize, usize, Vec<i64>, usize) {
+    let (checked, aborted, deferred, judged) = collect_tunnel_results(tasks).await;
+    // The batch is over: charge the failed tunnels (or not, when the
+    // test endpoint is the suspect), the way the lane's ladder reads them
+    match lane {
+        TunnelLane::T2 {
+            fail_limit,
+            min_secs,
+            spread_secs,
+        } => {
+            settle_t2_failures(
+                &ctx,
+                &state.verdicts,
+                &state.test_url,
+                fail_limit,
+                min_secs,
+                spread_secs,
+            )
+            .await;
+        }
+        TunnelLane::Revival => {
+            settle_revival_failures(&ctx, &state.verdicts, &state.test_url).await
+        }
+    }
+    classify_unavailable_outcomes(&ctx, &state).await;
+    (
+        checked,
+        aborted,
+        deferred,
+        judged,
+        state.engine_faults.load(Ordering::Relaxed),
+    )
 }
 
 /// The per-batch decision state of one running tunnel batch, shared with
@@ -2593,29 +2688,42 @@ fn write_meow_config(path: &std::path::Path, yaml: &str) -> anyhow::Result<()> {
 }
 
 /// Write the config content into the temporary file, with the restricted
-/// mode.
+/// mode: create it (see [`create_private_file`]), write the document and
+/// flush it to disk (see [`write_and_sync`]).
 fn write_config_file(temp: &std::path::Path, yaml: &str) -> anyhow::Result<()> {
+    let mut file = create_private_file(temp)?;
+    write_and_sync(&mut file, yaml, temp)
+}
+
+/// Create the temporary config file with the restricted mode (the whole
+/// hard-way contract is [`write_meow_config`]'s).
+///
+/// `create_new` is `O_CREAT|O_EXCL`: an existing name (a symlink, a hard
+/// link, another process' file) is a hard error instead of a truncation.
+/// On unix the mode is set twice on purpose: `mode` covers the window
+/// between `open` and `fchmod` (a umask can only make it stricter, so the
+/// file is never briefly readable), and `fchmod` on the open fd leaves no
+/// path re-resolution between check and use and ignores the umask, so the
+/// mode is exactly 0640. `O_NOFOLLOW` keeps a planted symlink from
+/// redirecting the write. Without POSIX modes the file is created
+/// exclusively and the directory's ACL governs access.
+fn create_private_file(temp: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            // `create_new` is `O_CREAT|O_EXCL`: an existing name (a
-            // symlink, a hard link, another process' file) is a hard error
-            // instead of a truncation
-            .create_new(true)
-            .mode(0o640)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(temp)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "cannot create the meow config file {}: {error}",
-                    temp.display()
-                )
-            })?;
-        // fchmod on the open fd: no path re-resolution between check and
-        // use, and the umask is ignored, so the mode is exactly 0640
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o640).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(temp).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot create the meow config file {}: {error}",
+            temp.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o640))
             .map_err(|error| {
                 anyhow::anyhow!(
@@ -2623,45 +2731,31 @@ fn write_config_file(temp: &std::path::Path, yaml: &str) -> anyhow::Result<()> {
                     temp.display()
                 )
             })?;
-        file.write_all(yaml.as_bytes()).map_err(|error| {
-            anyhow::anyhow!(
-                "cannot write the meow config file {}: {error}",
-                temp.display()
-            )
-        })?;
-        file.sync_all().map_err(|error| {
-            anyhow::anyhow!(
-                "cannot flush the meow config file {} to disk: {error}",
-                temp.display()
-            )
-        })?;
     }
-    #[cfg(not(unix))]
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temp)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "cannot create the meow config file {}: {error}",
-                    temp.display()
-                )
-            })?;
-        file.write_all(yaml.as_bytes()).map_err(|error| {
-            anyhow::anyhow!(
-                "cannot write the meow config file {}: {error}",
-                temp.display()
-            )
-        })?;
-        file.sync_all().map_err(|error| {
-            anyhow::anyhow!(
-                "cannot flush the meow config file {} to disk: {error}",
-                temp.display()
-            )
-        })?;
-    }
+    Ok(file)
+}
+
+/// Write the document into the open temporary file and flush it to disk,
+/// so the rename in [`write_meow_config`] never exposes a half-written
+/// config.
+fn write_and_sync(
+    file: &mut std::fs::File,
+    yaml: &str,
+    temp: &std::path::Path,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    file.write_all(yaml.as_bytes()).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot write the meow config file {}: {error}",
+            temp.display()
+        )
+    })?;
+    file.sync_all().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot flush the meow config file {} to disk: {error}",
+            temp.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -2783,11 +2877,9 @@ async fn write_meow_config_offloaded(path: std::path::PathBuf, yaml: String) -> 
 }
 
 /// The speed-measurement plan of one T2 batch: the rows whose
-/// last measurement is stale enough to re-measure, capped at
-/// `[network].speed_concurrency` lanes. Only the regular T2 lane measures —
-/// a quarantine revival is about getting the row back into the rotation,
-/// not about measuring it (owner decision, 2026-11-21: measure the
-/// delay-passers of the T2 batch).
+/// last measurement is stale enough to re-measure (see [`due_for_speed`]),
+/// on the engine's own measurement listeners (see
+/// [`engine_measurement_ports`]).
 ///
 /// The ports are not derived from config: the kernel's measurement
 /// listeners bind `port: 0` at startup, so the probe reads the resolved
@@ -2799,37 +2891,60 @@ async fn speed_plan(
     batch: &[proxies::ProxyRow],
     lane: TunnelLane,
 ) -> clash::SpeedPlan {
-    if !ctx.config.network.speed_enabled || !matches!(lane, TunnelLane::T2 { .. }) {
+    let due = due_for_speed(&ctx.config.network, batch, lane, now_ts());
+    if due.is_empty() {
         return clash::SpeedPlan::empty();
     }
-    let interval = ctx.config.network.speed_interval_secs as i64;
-    let now = now_ts();
-    let due: std::collections::HashSet<i64> = batch
+    let Some(ports) = engine_measurement_ports(ctx).await else {
+        return clash::SpeedPlan::empty();
+    };
+    clash::SpeedPlan { due, ports }
+}
+
+/// The rows of one batch that are due for a (re)measurement: never
+/// measured, or measured at least `[network].speed_interval_secs` ago.
+/// Only the regular T2 lane measures — a quarantine revival is about
+/// getting the row back into the rotation, not about measuring it (owner
+/// decision, 2026-11-21: measure the delay-passers of the T2 batch).
+fn due_for_speed(
+    network: &fumox_core::config::NetworkConfig,
+    batch: &[proxies::ProxyRow],
+    lane: TunnelLane,
+    now: i64,
+) -> std::collections::HashSet<i64> {
+    if !network.speed_enabled || !matches!(lane, TunnelLane::T2 { .. }) {
+        return std::collections::HashSet::new();
+    }
+    let interval = network.speed_interval_secs as i64;
+    batch
         .iter()
         .filter(|row| {
             row.speed_at
                 .is_none_or(|at| now.saturating_sub(at) >= interval)
         })
         .map(|row| row.id)
-        .collect();
-    if due.is_empty() {
-        return clash::SpeedPlan::empty();
-    }
+        .collect()
+}
+
+/// The engine's measurement-listener ports for one batch, capped at
+/// `[network].speed_concurrency` lanes. `None` degrades the batch to
+/// delay-only: an engine that cannot be asked, or that reports fewer lanes
+/// than the config wants, must not cost a row its tunnel check.
+async fn engine_measurement_ports(ctx: &Context) -> Option<Vec<u16>> {
     let listeners = match ctx.meow.listeners().await {
         Ok(listeners) => listeners,
         Err(error) => {
             tracing::warn!(%error, "cannot discover the engine's measurement listeners, the batch is delay-only");
-            return clash::SpeedPlan::empty();
+            return None;
         }
     };
-    let ports = match clash::measurement_ports(&listeners, ctx.config.network.speed_concurrency) {
-        Ok(ports) => ports,
+    match clash::measurement_ports(&listeners, ctx.config.network.speed_concurrency) {
+        Ok(ports) => Some(ports),
         Err(error) => {
             tracing::warn!(%error, "the engine has no usable measurement listeners, the batch is delay-only");
-            return clash::SpeedPlan::empty();
+            None
         }
-    };
-    clash::SpeedPlan { due, ports }
+    }
 }
 
 /// Generate a Clash batch, reload meow-rs, and delay-test every proxy
@@ -3202,28 +3317,37 @@ fn heartbeat_payload(interval_secs: u64, cycle_interval_secs: u64) -> anyhow::Re
 }
 
 /// Periodically upsert `probe_heartbeat` into `meta` so the admin panel
-/// can tell the daemon is alive. The payload carries the daemon's
-/// effective beat and cycle periods: server and probe may read different
-/// config files, so the panel must threshold against the schedule actually
-/// running, not against its own copy of the config.
+/// can tell the daemon is alive.
 async fn heartbeat_loop(ctx: Arc<Context>) {
     let period = Duration::from_secs(ctx.config.probe.heartbeat_interval_secs.max(5));
-    let cycle_secs = ctx.config.probe.cycle_interval_secs.max(1);
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         ticker.tick().await;
-        let payload = match heartbeat_payload(period.as_secs(), cycle_secs) {
-            Ok(payload) => payload,
-            Err(error) => {
-                tracing::warn!(%error, "failed to serialize the probe heartbeat");
-                continue;
-            }
-        };
-        if let Err(error) = meta_set(&ctx.pool, probe_repo::meta::HEARTBEAT_KEY, &payload).await {
-            tracing::warn!(%error, "failed to write probe heartbeat");
+        stamp_heartbeat(&ctx).await;
+    }
+}
+
+/// One beat: stamp `probe_heartbeat` with the daemon's effective beat and
+/// cycle periods. Server and probe may read different config files, so the
+/// panel must threshold staleness against the schedule actually running,
+/// not against its own copy of the config. Best effort: a stamp that
+/// cannot be written is reported and the loop beats again.
+async fn stamp_heartbeat(ctx: &Context) {
+    let probe = &ctx.config.probe;
+    let payload = match heartbeat_payload(
+        probe.heartbeat_interval_secs.max(5),
+        probe.cycle_interval_secs.max(1),
+    ) {
+        Ok(payload) => payload,
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize the probe heartbeat");
+            return;
         }
+    };
+    if let Err(error) = meta_set(&ctx.pool, probe_repo::meta::HEARTBEAT_KEY, &payload).await {
+        tracing::warn!(%error, "failed to write probe heartbeat");
     }
 }
 

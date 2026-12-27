@@ -183,6 +183,47 @@ mod tests {
     }
 
     #[test]
+    fn the_capacity_boundary_keeps_a_full_store() {
+        let store = FlashStore::new();
+        for idx in 0..CAPACITY {
+            store.put(&format!("s{idx}"), "m".into(), FlashLevel::Ok);
+        }
+        assert!(
+            store.take("s0").is_some(),
+            "an entry was evicted before the store reached its capacity"
+        );
+        assert!(store.take(&format!("s{}", CAPACITY - 1)).is_some());
+    }
+
+    #[test]
+    fn taking_one_session_keeps_the_others_in_the_eviction_order() {
+        let store = FlashStore::new();
+        store.put("s1", "one".into(), FlashLevel::Ok);
+        store.put("s2", "two".into(), FlashLevel::Ok);
+        assert_eq!(store.take("s1").map(|(m, _)| m), Some("one".to_string()));
+        for idx in 0..CAPACITY {
+            store.put(&format!("n{idx}"), "m".into(), FlashLevel::Ok);
+        }
+        assert_eq!(
+            store.take("s2"),
+            None,
+            "an untaken session escaped the capacity eviction"
+        );
+    }
+
+    #[test]
+    fn an_expired_message_is_dropped() {
+        let store = FlashStore::new();
+        store.put("s1", "hello".into(), FlashLevel::Ok);
+        {
+            let mut inner = store.lock();
+            let (_, _, at) = inner.entries.get_mut("s1").expect("entry stored");
+            *at = Instant::now() - TTL - Duration::from_secs(1);
+        }
+        assert_eq!(store.take("s1"), None, "a message outlived its TTL");
+    }
+
+    #[test]
     fn an_unknown_level_header_is_the_default_toast() {
         assert_eq!(FlashLevel::from_header("error"), FlashLevel::Error);
         assert_eq!(FlashLevel::from_header("ok"), FlashLevel::Ok);

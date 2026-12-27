@@ -476,4 +476,348 @@ mod tests {
             .await;
         assert_eq!(fetch_row(&pool, "198.51.4.0").await.egress_country, None);
     }
+
+    // --- Minimal MaxMind DB fixtures (same builder as fumox-core/src/geo.rs
+    // tests): one /24 routes to one record, every off-path branch is empty,
+    // so an active GeoResolver can be exercised without the never-committed
+    // GeoLite2 files.
+
+    /// Encodes a MaxMind DB control byte with its payload size.
+    fn mmdb_header(out: &mut Vec<u8>, data_type: usize, size: usize) {
+        if data_type >= 8 {
+            assert!(size < 29, "the fixture extended data fits five bits");
+            out.push(size as u8);
+            out.push((data_type - 7) as u8);
+            return;
+        }
+        let prefix = (data_type << 5) as u8;
+        match size {
+            s if s < 29 => out.push(prefix | s as u8),
+            s if s < 285 => {
+                out.push(prefix | 29);
+                out.push((s - 29) as u8);
+            }
+            s => {
+                out.push(prefix | 30);
+                out.extend_from_slice(&u16::try_from(s - 285).unwrap().to_be_bytes());
+            }
+        }
+    }
+
+    fn mmdb_string(value: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        mmdb_header(&mut out, 2, value.len());
+        out.extend_from_slice(value.as_bytes());
+        out
+    }
+
+    fn mmdb_uint(data_type: usize, value: u64) -> Vec<u8> {
+        let bytes = value.to_be_bytes();
+        let first = bytes
+            .iter()
+            .position(|b| *b != 0)
+            .unwrap_or(bytes.len() - 1);
+        let mut out = Vec::new();
+        mmdb_header(&mut out, data_type, bytes.len() - first);
+        out.extend_from_slice(&bytes[first..]);
+        out
+    }
+
+    fn mmdb_map(entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+        let mut out = Vec::new();
+        mmdb_header(&mut out, 7, entries.len());
+        for (key, value) in entries {
+            out.extend_from_slice(&key);
+            out.extend_from_slice(&value);
+        }
+        out
+    }
+
+    fn mmdb_array(items: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut out = Vec::new();
+        mmdb_header(&mut out, 11, items.len());
+        for item in items {
+            out.extend_from_slice(&item);
+        }
+        out
+    }
+
+    fn city_record() -> Vec<u8> {
+        let names = |en: &str| mmdb_map(vec![(mmdb_string("en"), mmdb_string(en))]);
+        let country = |code: &str, name: &str| {
+            mmdb_map(vec![
+                (mmdb_string("iso_code"), mmdb_string(code)),
+                (mmdb_string("names"), names(name)),
+            ])
+        };
+        mmdb_map(vec![
+            (
+                mmdb_string("city"),
+                mmdb_map(vec![(mmdb_string("names"), names("Berlin"))]),
+            ),
+            (mmdb_string("country"), country("DE", "Germany")),
+            (mmdb_string("registered_country"), country("DE", "Germany")),
+        ])
+    }
+
+    fn asn_record() -> Vec<u8> {
+        mmdb_map(vec![
+            (mmdb_string("autonomous_system_number"), mmdb_uint(6, 15169)),
+            (
+                mmdb_string("autonomous_system_organization"),
+                mmdb_string("Google LLC"),
+            ),
+        ])
+    }
+
+    fn fixture_mmdb(prefix: [u8; 3], record: &[u8], database_type: &str) -> Vec<u8> {
+        let record_24 = |value: u32| [(value >> 16) as u8, (value >> 8) as u8, value as u8];
+        let node_count: u32 = 24;
+        let mut tree = vec![0u8; node_count as usize * 6];
+        for node in 0..node_count {
+            let (left, right) = if node + 1 == node_count {
+                let pointer = record_24(node_count + 16);
+                (pointer, pointer)
+            } else {
+                let child = record_24(node + 1);
+                let empty = record_24(node_count);
+                let bit = (prefix[node as usize / 8] >> (7 - node % 8)) & 1;
+                if bit == 0 {
+                    (child, empty)
+                } else {
+                    (empty, child)
+                }
+            };
+            let base = node as usize * 6;
+            tree[base..base + 3].copy_from_slice(&left);
+            tree[base + 3..base + 6].copy_from_slice(&right);
+        }
+        let mut out = tree;
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(record);
+        out.extend_from_slice(&[0xAB, 0xCD, 0xEF]);
+        out.extend_from_slice(b"MaxMind.com");
+        out.extend_from_slice(&mmdb_map(vec![
+            (mmdb_string("binary_format_major_version"), mmdb_uint(5, 2)),
+            (mmdb_string("binary_format_minor_version"), mmdb_uint(5, 0)),
+            (mmdb_string("build_epoch"), mmdb_uint(9, 1_700_000_000)),
+            (mmdb_string("database_type"), mmdb_string(database_type)),
+            (
+                mmdb_string("description"),
+                mmdb_map(vec![(mmdb_string("en"), mmdb_string("fumox test fixture"))]),
+            ),
+            (mmdb_string("ip_version"), mmdb_uint(5, 4)),
+            (
+                mmdb_string("languages"),
+                mmdb_array(vec![mmdb_string("en")]),
+            ),
+            (
+                mmdb_string("node_count"),
+                mmdb_uint(6, u64::from(node_count)),
+            ),
+            (mmdb_string("record_size"), mmdb_uint(5, 24)),
+        ]));
+        out
+    }
+
+    /// Writes both fixture databases into a fresh temp directory with the
+    /// same /24 (`93.184.216.0/24`) routed to the City and ASN records.
+    fn fixture_egress_db_dir(tag: &str) -> std::path::PathBuf {
+        use fumox_core::config::GeoDbKind;
+        let dir = std::env::temp_dir().join(format!(
+            "fumox-egress-geo-fixture-{}-{tag}-{}",
+            std::process::id(),
+            fumox_core::models::new_id()
+        ));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        std::fs::write(
+            dir.join(GeoDbKind::City.file_name()),
+            fixture_mmdb([93, 184, 216], &city_record(), "GeoLite2-City"),
+        )
+        .expect("city fixture");
+        std::fs::write(
+            dir.join(GeoDbKind::Asn.file_name()),
+            fixture_mmdb([93, 184, 216], &asn_record(), "GeoLite2-ASN"),
+        )
+        .expect("asn fixture");
+        dir
+    }
+
+    /// The public entry with an active resolver fills the egress facts: it
+    /// must neither skip an active resolver nor be an empty body.
+    #[tokio::test]
+    async fn backfill_entry_fills_rows_with_an_active_resolver() {
+        let pool = temp_pool().await;
+        seed_rows_with_egress_ip(&pool, 1, 1).await;
+        sqlx::query("UPDATE proxies SET egress_ip = '93.184.216.34' WHERE host = '198.51.1.0'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let resolver = Arc::new(GeoResolver::new(&GeoConfig {
+            enabled: true,
+            db_dir: fixture_egress_db_dir("active"),
+            ..Default::default()
+        }));
+        assert!(resolver.is_active(), "the fixture databases must open");
+
+        backfill_missing_egress_geo_within_budget(pool.clone(), resolver, Duration::from_secs(60))
+            .await;
+
+        let row = fetch_row(&pool, "198.51.1.0").await;
+        assert_eq!(row.egress_country.as_deref(), Some("DE"));
+        assert_eq!(row.egress_asn.as_deref(), Some("AS15169"));
+        assert_eq!(row.egress_asn_org.as_deref(), Some("Google LLC"));
+        assert_eq!(
+            proxies::count_missing_egress_geo(&pool, BOTH_FACTS)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// An idle pass logs at debug ("nothing to fill"), not at info
+    /// ("pass finished"): the info line is reserved for passes that filled
+    /// rows or left work behind.
+    #[tokio::test]
+    async fn egress_pass_logs_nothing_to_fill_for_an_idle_pool() {
+        let pool = temp_pool().await;
+        let geo = FakeGeo {
+            calls: AtomicUsize::new(0),
+            facts: true,
+        };
+        let (make_writer, captured) = fumox_core::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(make_writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        crate::test_support::stabilize_callsite_interests();
+        tracing::callsite::rebuild_interest_cache();
+
+        egress_pass(&geo, &pool, BOTH_FACTS, Duration::from_secs(60)).await;
+
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("egress geo backfill: nothing to fill"),
+            "an idle pass must log the debug line: {logs}"
+        );
+        assert!(
+            !logs.contains("egress geo backfill pass finished"),
+            "an idle pass must not log the info line: {logs}"
+        );
+        assert_eq!(geo.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// `egress_pass` really runs the backfill (rows filled, remaining 0) and
+    /// a pass that filled rows logs the info "pass finished" line.
+    #[tokio::test]
+    async fn egress_pass_fills_rows_and_logs_the_finished_pass() {
+        let pool = temp_pool().await;
+        seed_rows_with_egress_ip(&pool, 1, 8).await;
+        let geo = FakeGeo {
+            calls: AtomicUsize::new(0),
+            facts: true,
+        };
+        let (make_writer, captured) = fumox_core::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(make_writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        crate::test_support::stabilize_callsite_interests();
+        tracing::callsite::rebuild_interest_cache();
+
+        egress_pass(&geo, &pool, BOTH_FACTS, Duration::from_secs(60)).await;
+
+        let row = fetch_row(&pool, "198.51.8.0").await;
+        assert_eq!(row.egress_country.as_deref(), Some("US"));
+        assert_eq!(row.egress_asn.as_deref(), Some("AS15169"));
+        assert_eq!(geo.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            proxies::count_missing_egress_geo(&pool, BOTH_FACTS)
+                .await
+                .unwrap(),
+            0
+        );
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("egress geo backfill pass finished"),
+            "a pass that filled rows must log the info line: {logs}"
+        );
+        assert!(
+            !logs.contains("egress geo backfill: nothing to fill"),
+            "a pass that filled rows must not log the idle line: {logs}"
+        );
+    }
+
+    /// The walk keeps paginating past one BATCH: all `BATCH + 1` rows are
+    /// resolved and filled, not just the first page.
+    #[tokio::test]
+    async fn egress_backfill_walks_every_page_beyond_the_batch_size() {
+        let pool = temp_pool().await;
+        let total = BATCH as usize + 1;
+        let src = source("srcEgressPaged");
+        fumox_core::repo::sources::create(&pool, &src)
+            .await
+            .unwrap();
+        let entries: Vec<ProxyEntry> = (0..total)
+            .map(|i| entry(&format!("egress-page-{i}.example")))
+            .collect();
+        proxies::reconcile_source(
+            &pool,
+            &src.id,
+            &entries,
+            &[],
+            fumox_core::models::now_ts(),
+            fumox_core::ingest::IngestPolicy::refresh(true, true),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE proxies SET egress_ip = '93.184.216.34'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let geo = FakeGeo {
+            calls: AtomicUsize::new(0),
+            facts: true,
+        };
+        let updated = run_egress_backfill(&geo, &pool, Duration::from_secs(60), BOTH_FACTS).await;
+        assert_eq!(updated, total);
+        assert_eq!(geo.calls.load(Ordering::SeqCst), total);
+        assert_eq!(
+            proxies::count_missing_egress_geo(&pool, BOTH_FACTS)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// A failed lookup stores the current unix time in
+    /// `last_egress_geo_attempt_at`, the unit the retry window compares
+    /// against `now_ts()` on the next pass.
+    #[tokio::test]
+    async fn a_failed_lookup_records_the_attempt_at_the_current_time() {
+        let pool = temp_pool().await;
+        seed_rows_with_egress_ip(&pool, 1, 9).await;
+        let geo = FakeGeo {
+            calls: AtomicUsize::new(0),
+            facts: false,
+        };
+        let before = fumox_core::models::now_ts();
+        let updated = run_egress_backfill(&geo, &pool, Duration::from_secs(60), BOTH_FACTS).await;
+        let after = fumox_core::models::now_ts();
+        assert_eq!(updated, 0);
+        assert_eq!(geo.calls.load(Ordering::SeqCst), 1);
+        let row = fetch_row(&pool, "198.51.9.0").await;
+        let stamped = row
+            .last_egress_geo_attempt_at
+            .expect("the failed lookup must stamp the attempt time");
+        assert!(
+            (before..=after).contains(&stamped),
+            "attempt timestamp {stamped} must be the current unix time ({before}..={after})"
+        );
+    }
 }

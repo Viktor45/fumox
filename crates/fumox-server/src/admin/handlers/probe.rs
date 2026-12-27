@@ -113,7 +113,7 @@ struct MeowContact {
 
 /// RSS as a share of the limit, when meow-rs resolved one.
 fn percent_of_limit(mem: &MeowMemory) -> Option<f64> {
-    (mem.os_limit_bytes > 0).then(|| mem.rss_bytes as f64 * 100.0 / mem.os_limit_bytes as f64)
+    (mem.os_limit_bytes > 0).then_some(mem.rss_bytes as f64 * 100.0 / mem.os_limit_bytes as f64)
 }
 
 /// Human-readable byte count, one decimal above a KiB.
@@ -1047,6 +1047,293 @@ mod tests {
             forwarded_past_the_cap, 0,
             "the cap must win every step once the deadline has passed: \
              {forwarded_past_the_cap} of 64 steps forwarded an event after it"
+        );
+    }
+
+    /// A minimal template for the panel-side helpers: embedded catalogs,
+    /// no records, and an `Ok` backlog that never fired.
+    fn base_template() -> ProbeTemplate {
+        let lang =
+            crate::admin::i18n::Locales::load(std::path::Path::new("/nonexistent-fumox-locales"))
+                .resolve("en");
+        let probe = ProbeConfig::default();
+        ProbeTemplate {
+            lang,
+            langs: Vec::new(),
+            theme: Theme::default(),
+            active: "probe",
+            csrf: String::new(),
+            proxy_counts: Vec::new(),
+            heartbeat: None,
+            heartbeat_unreadable: false,
+            meow_last_ok: None,
+            meow_unreadable: false,
+            last_rotation: None,
+            server_retention: None,
+            journal_probe_rows: 0,
+            journal_fetch_rows: 0,
+            retention_probe_days: 0,
+            retention_fetch_days: 0,
+            retention_removed_days: 0,
+            meow_memory: None,
+            coverage: Vec::new(),
+            speed_enabled: false,
+            speed_measured: 0,
+            speed_stale: 0,
+            speed_fail_24h: 0,
+            trace_fail_24h: 0,
+            quarantine_count: 0,
+            queue: Vec::new(),
+            probe_view: ProbeView {
+                cycle_interval_secs: probe.cycle_interval_secs,
+                concurrency: probe.concurrency,
+            },
+            backlog: compute_backlog(&BacklogInputs::default(), &probe),
+        }
+    }
+
+    fn queue_row(ladder_step: i64) -> QuarantineQueueRow {
+        QuarantineQueueRow {
+            id: 1,
+            name: "proxy".to_string(),
+            host: "proxy.example".to_string(),
+            port: 1080,
+            scheme: "socks5".to_string(),
+            quarantined_at: None,
+            ladder_at: None,
+            ladder_step,
+        }
+    }
+
+    /// `proxy_total` is the headline number of the overview card: every
+    /// status bucket has to be summed, not a constant.
+    #[test]
+    fn proxy_total_sums_every_status_bucket() {
+        let mut tpl = base_template();
+        tpl.proxy_counts = vec![("active".to_string(), 5), ("quarantine".to_string(), 2)];
+        assert_eq!(tpl.proxy_total(), 7);
+        tpl.proxy_counts.clear();
+        assert_eq!(tpl.proxy_total(), 0);
+    }
+
+    /// Ladder step 0 is the second chance; step 1 and above are the Nth
+    /// recheck. The boundary at 1 is the whole contract of the label.
+    #[test]
+    fn ladder_step_zero_is_second_chance_and_one_or_more_is_recheck_n() {
+        let tpl = base_template();
+        assert_eq!(
+            tpl.step_label(&queue_row(0)),
+            tpl.lang.t("probe.step_second_chance").to_string(),
+            "step 0 is the second chance"
+        );
+        for step in [1_i64, 2, 5] {
+            assert_eq!(
+                tpl.step_label(&queue_row(step)),
+                tpl.lang.t_args("probe.step_recheck", &[step.to_string()]),
+                "step {step} is the Nth recheck"
+            );
+        }
+    }
+
+    /// `mem_ts` and `has_mem` follow the presence and timestamp of the
+    /// `meow_memory` record: no record means hidden/zero, a record means
+    /// shown with its real timestamp.
+    #[test]
+    fn memory_reading_presence_and_timestamp_come_from_the_record() {
+        let mut tpl = base_template();
+        assert!(!tpl.has_mem(), "no reading, nothing to show");
+        assert_eq!(tpl.mem_ts(), 0);
+
+        tpl.meow_memory = Some(MeowMemory {
+            rss_bytes: 1_024,
+            os_limit_bytes: 0,
+            ts: 1_700_000_123,
+        });
+        assert!(tpl.has_mem(), "a reading must be shown");
+        assert_eq!(tpl.mem_ts(), 1_700_000_123);
+    }
+
+    /// The deep-queue factor renders the depth over the per-cycle sample
+    /// capacity (with the `max(1)` divide-by-zero guard), not a modulo or
+    /// product.
+    #[test]
+    fn deep_queue_factor_reports_the_ratio_of_depth_to_sample() {
+        let mut tpl = base_template();
+        tpl.backlog = BacklogDiagnostic {
+            level: BacklogLevel::Warning,
+            factors: vec![fumox_core::probe_backlog::BacklogFactor { key: "deep_queue" }],
+            recs: Vec::new(),
+            target_drain_minutes: 60,
+            quarantine_count: 10,
+            due_count: 0,
+            due_capacity: 3,
+            oldest_quarantined_age_secs: None,
+            heartbeat_age_secs: None,
+            drain_minutes: None,
+            stale_days: 7,
+        };
+        let expected = tpl.lang.t_named(
+            "probe.factor_deep_queue",
+            &[("count", "10".to_string()), ("ratio", "3".to_string())],
+        );
+        assert_eq!(tpl.backlog_factor_text(&0), expected);
+
+        // A zero capacity falls back to 1: divide by one, not by zero
+        tpl.backlog.due_capacity = 0;
+        let expected = tpl.lang.t_named(
+            "probe.factor_deep_queue",
+            &[("count", "10".to_string()), ("ratio", "10".to_string())],
+        );
+        assert_eq!(tpl.backlog_factor_text(&0), expected);
+    }
+
+    /// The stale-oldest factor rounds the wait up to whole days: 25 h is
+    /// two days, exactly 24 h is one, not a remainder or a product.
+    #[test]
+    fn stale_oldest_factor_rounds_up_to_whole_days() {
+        let mut tpl = base_template();
+        tpl.backlog = BacklogDiagnostic {
+            level: BacklogLevel::Warning,
+            factors: vec![fumox_core::probe_backlog::BacklogFactor {
+                key: "stale_oldest",
+            }],
+            recs: Vec::new(),
+            target_drain_minutes: 60,
+            quarantine_count: 1,
+            due_count: 0,
+            due_capacity: 50,
+            oldest_quarantined_age_secs: Some(90_000), // 25 h
+            heartbeat_age_secs: None,
+            drain_minutes: None,
+            stale_days: 7,
+        };
+        let expected = tpl.lang.t_named(
+            "probe.factor_stale_oldest",
+            &[("days", "2".to_string()), ("limit", "7".to_string())],
+        );
+        assert_eq!(tpl.backlog_factor_text(&0), expected);
+
+        tpl.backlog.oldest_quarantined_age_secs = Some(86_400); // exactly 24 h
+        let expected = tpl.lang.t_named(
+            "probe.factor_stale_oldest",
+            &[("days", "1".to_string()), ("limit", "7".to_string())],
+        );
+        assert_eq!(tpl.backlog_factor_text(&0), expected);
+    }
+
+    /// The daemon heartbeat's alive verdict is the age `now - ts` against
+    /// the stale threshold, not a sum with the timestamp.
+    #[test]
+    fn heartbeat_alive_verdict_measures_age_from_now() {
+        let probe = ProbeConfig::default();
+        let now = 1_000_000_i64;
+        let stale_after = heartbeat_stale_after(&probe, None);
+        let key = probe_repo::meta::HEARTBEAT_KEY;
+        let mut meta = HashMap::new();
+
+        meta.insert(
+            key.to_string(),
+            format!(r#"{{"ts":{},"pid":1,"version":"0.1.0"}}"#, now - 10),
+        );
+        let fresh = parse_probe_meta(&meta, now, &probe);
+        let hb = fresh.heartbeat.expect("a parsable heartbeat record");
+        assert!(hb.alive, "a beat 10 s old is alive");
+
+        meta.insert(
+            key.to_string(),
+            format!(
+                r#"{{"ts":{},"pid":1,"version":"0.1.0"}}"#,
+                now - stale_after - 1
+            ),
+        );
+        let old = parse_probe_meta(&meta, now, &probe);
+        let hb = old.heartbeat.expect("a parsable heartbeat record");
+        assert!(!hb.alive, "a beat past the stale threshold is dead");
+    }
+
+    /// The meow-rs contact's alive verdict is the age `now - ts` against
+    /// its stale threshold, not a sum with the timestamp.
+    #[test]
+    fn meow_contact_alive_verdict_measures_age_from_now() {
+        let probe = ProbeConfig::default();
+        let now = 1_000_000_i64;
+        let stale_after = meow_stale_after(&probe, None);
+        let key = probe_repo::meta::MEOW_LAST_OK_KEY;
+        let mut meta = HashMap::new();
+
+        meta.insert(key.to_string(), (now - 10).to_string());
+        let fresh = parse_probe_meta(&meta, now, &probe);
+        let contact = fresh.meow_last_ok.expect("a parsable contact stamp");
+        assert!(contact.alive, "a contact 10 s old is alive");
+
+        meta.insert(key.to_string(), (now - stale_after - 1).to_string());
+        let old = parse_probe_meta(&meta, now, &probe);
+        let contact = old.meow_last_ok.expect("a parsable contact stamp");
+        assert!(
+            !contact.alive,
+            "a contact past the stale threshold is stale"
+        );
+    }
+
+    /// The advisory event at the lifetime cap has to be a named `rotate`
+    /// event with its reconnect hint and short retry, not an empty default.
+    #[tokio::test]
+    async fn rotate_event_advises_reconnect_with_retry() {
+        use axum::response::IntoResponse;
+        use http_body_util::BodyExt;
+
+        let response = Sse::new(futures_util::stream::once(async {
+            Ok::<_, Infallible>(rotate_event())
+        }))
+        .into_response();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(
+            text,
+            "event: rotate\ndata: connection lifetime reached; the browser reconnects\nretry: 3000\n\n"
+        );
+    }
+
+    /// The disconnect guard logs a stream dropped mid-flight, with the
+    /// connection id, and stays silent on a planned end (the stream logs
+    /// that itself).
+    #[test]
+    fn sse_disconnect_guard_logs_only_a_mid_flight_drop() {
+        let (make_writer, captured) = fumox_core::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(make_writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        crate::test_support::stabilize_callsite_interests();
+        tracing::callsite::rebuild_interest_cache();
+
+        {
+            let _mid_flight = SseDisconnectGuard {
+                conn: "conn-mid".to_string(),
+                planned: false,
+            };
+        }
+        {
+            let _planned = SseDisconnectGuard {
+                conn: "conn-planned".to_string(),
+                planned: true,
+            };
+        }
+
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("SSE stream dropped mid-flight"),
+            "a mid-flight drop must be logged: {logs}"
+        );
+        assert!(
+            logs.contains("conn-mid"),
+            "the log carries the connection id: {logs}"
+        );
+        assert!(
+            !logs.contains("conn-planned"),
+            "a planned end is logged by the stream, not the guard: {logs}"
         );
     }
 }

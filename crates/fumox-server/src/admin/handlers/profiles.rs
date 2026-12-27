@@ -1495,6 +1495,286 @@ mod tests {
         assert!(!slug_changed(Some("p1"), Some("p1")));
         assert!(!slug_changed(None, Some("p2")));
         assert!(!slug_changed(None, None));
+        // A stored empty slug is no link at all: replacing it breaks nothing
+        assert!(!slug_changed(Some(""), Some("p2")));
+        assert!(!slug_changed(Some(""), None));
+        assert!(!slug_changed(Some(""), Some("")));
+    }
+
+    /// The token field value: a hashed row shows the fixed stand-in, a
+    /// legacy plain-text row its mask, an absent token an empty field.
+    /// The placeholder detector recognizes both masks and nothing else:
+    /// a typed value (including one carrying a bullet) is not a mask.
+    #[test]
+    fn token_placeholder_and_detection_cover_hashed_and_legacy_values() {
+        assert_eq!(token_placeholder(None), "");
+        let hashed = fumox_core::token::hash("secret-value");
+        assert!(fumox_core::token::is_hashed(&hashed));
+        assert_eq!(token_placeholder(Some(&hashed)), TOKEN_PLACEHOLDER);
+        let legacy = "plain-secret-token";
+        assert_eq!(token_placeholder(Some(legacy)), mask_secret(legacy));
+        assert_ne!(token_placeholder(Some(legacy)), TOKEN_PLACEHOLDER);
+
+        assert!(is_token_placeholder(TOKEN_PLACEHOLDER));
+        assert!(is_token_placeholder("••••"));
+        assert!(is_token_placeholder("abc…••••"));
+        assert!(!is_token_placeholder("plain-secret-token"));
+        assert!(!is_token_placeholder("tok•en"));
+        assert!(!is_token_placeholder(""));
+        assert!(!is_token_placeholder(&hashed));
+    }
+
+    /// Every output format is offered in the select, exactly one carries
+    /// the selected mark, and an empty selection defaults to `uri_list`.
+    #[test]
+    fn format_options_lists_every_format_and_marks_the_selected_one() {
+        let lang = test_lang();
+        let opts = format_options("clash", &lang);
+        let values: Vec<&str> = opts.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(values, ["uri_list", "base64", "clash", "sing_box"]);
+        assert!(opts.iter().all(|o| o.available));
+        let selected: Vec<&str> = opts
+            .iter()
+            .filter(|o| o.selected)
+            .map(|o| o.value.as_str())
+            .collect();
+        assert_eq!(selected, ["clash"]);
+
+        let default = format_options("", &lang);
+        let selected: Vec<&str> = default
+            .iter()
+            .filter(|o| o.selected)
+            .map(|o| o.value.as_str())
+            .collect();
+        assert_eq!(selected, ["uri_list"]);
+    }
+
+    /// The composition checklist carries every source with the checked and
+    /// position state of the composition (and nothing else checked).
+    #[tokio::test]
+    async fn source_picks_marks_only_the_selected_sources() {
+        let (_dir, state) = test_state().await;
+        seed_member_source(&state.pool, "srcPickA", "first").await;
+        seed_member_source(&state.pool, "srcPickB", "second").await;
+
+        let picks = source_picks(&state, &[("srcPickB".to_string(), 3)])
+            .await
+            .unwrap();
+        assert_eq!(picks.len(), 2, "every source is listed: {picks:?}");
+        let a = picks
+            .iter()
+            .find(|p| p.id == "srcPickA")
+            .expect("source A is listed");
+        assert!(!a.checked, "an unselected source stays unchecked");
+        assert_eq!(a.position, 0);
+        let b = picks
+            .iter()
+            .find(|p| p.id == "srcPickB")
+            .expect("source B is listed");
+        assert!(b.checked, "a selected source is checked");
+        assert_eq!(b.position, 3);
+    }
+
+    /// The new-profile form renders the full format list, the enabled
+    /// checkbox checked by default, and the source checklist.
+    #[tokio::test]
+    async fn profile_form_renders_the_new_profile_defaults() {
+        let (_dir, state) = test_state().await;
+        seed_member_source(&state.pool, "srcFormA", "form-source").await;
+        let response = profile_form(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response_text(response).await;
+        assert!(
+            html.contains(r#"action="/admin/profiles/new""#),
+            "the new-profile form must render: {html}"
+        );
+        for value in ["uri_list", "base64", "clash", "sing_box"] {
+            assert!(
+                html.contains(&format!(r#"<option value="{value}""#)),
+                "format option {value} missing: {html}"
+            );
+        }
+        assert!(
+            html.contains(r#"id="profile-enabled" checked>"#),
+            "a new profile defaults to enabled: {html}"
+        );
+        assert!(
+            html.contains("form-source") && html.contains(r#"value="srcFormA""#),
+            "the source checklist must list the source: {html}"
+        );
+    }
+
+    /// A stale form post naming a vanished source is a field error on
+    /// `sources`, not a silent save.
+    #[tokio::test]
+    async fn validate_composition_reports_a_missing_source() {
+        let (_dir, state) = test_state().await;
+        let lang = state.locales.default_lang();
+        let form: Vec<(String, String)> = vec![
+            ("name".into(), "p1".into()),
+            ("output_format".into(), "uri_list".into()),
+        ];
+        let composition = vec![("missing-src".to_string(), 0)];
+        let errors = field_errors(
+            build_profile_from_form(&state, &lang, &form, &composition, None)
+                .await
+                .expect_err("a stale source id must be refused"),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|(field, message)| field == "sources" && message.contains("missing-src")),
+            "the missing source must land on the sources field: {errors:?}"
+        );
+    }
+
+    /// The 422 re-render hands the pipeline validation message to the
+    /// pipeline widget (the form has no per-field block for it); another
+    /// field's error must not be passed in its place.
+    #[tokio::test]
+    async fn form_error_response_shows_the_pipeline_error_in_the_widget() {
+        let (_dir, state) = test_state().await;
+        let lang = state.locales.default_lang();
+        let form: Vec<(String, String)> = vec![
+            ("pipeline_mode".into(), "raw".into()),
+            ("pipeline".into(), "not json".into()),
+        ];
+        let errors = vec![
+            ("name".into(), "name too short".into()),
+            ("pipeline".into(), "the pipeline is broken".into()),
+        ];
+        let response =
+            form_error_response(&state, lang, &HeaderMap::new(), &form, None, errors).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = response_text(response).await;
+        assert!(
+            html.contains("the pipeline is broken"),
+            "the pipeline error must reach the widget: {html}"
+        );
+    }
+
+    async fn response_text(response: Response) -> String {
+        use http_body_util::BodyExt;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// The detail card renders the live preview and the dedup stats:
+    /// two link rows with one fingerprint are one duplicate, not three.
+    #[tokio::test]
+    async fn profile_detail_renders_the_preview_and_dedup_stats() {
+        let (_dir, state) = test_state().await;
+        let pool = state.pool.clone();
+        seed_member_source(&pool, "srcDetailA", "first").await;
+        seed_member_source(&pool, "srcDetailB", "second").await;
+        let (proxy_id,): (i64,) = sqlx::query_as(
+            "INSERT INTO proxies
+                 (fingerprint, scheme, name, host, port, credential, params,
+                  unknown_params, raw_line, status, fail_count, ladder_step,
+                  created_at, updated_at)
+             VALUES (?, 'vless', ?, ?, 443, 'uuid', '{}', '{}', '', 'ready', 0, 0, 1, 1)
+             RETURNING id",
+        )
+        .bind("fp-detail-dup")
+        .bind("detail-proxy")
+        .bind("detail.example.com")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        for source_id in ["srcDetailA", "srcDetailB"] {
+            sqlx::query(
+                "INSERT INTO proxy_source_links (proxy_id, source_id, seen_at) VALUES (?, ?, ?)",
+            )
+            .bind(proxy_id)
+            .bind(source_id)
+            .bind(now_ts())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let now = now_ts();
+        let profile = Profile {
+            id: "profDetail1".into(),
+            slug: None,
+            access_token: None,
+            name: "detail".into(),
+            output_format: OutputFormat::UriList,
+            pipeline: None,
+            countries: Vec::new(),
+            include_unknown_country: false,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        profiles::create(&pool, &profile).await.unwrap();
+        profiles::replace_sources(
+            &pool,
+            &profile.id,
+            &[("srcDetailA".into(), 0), ("srcDetailB".into(), 1)],
+        )
+        .await
+        .unwrap();
+
+        let response = profile_detail(
+            State(state.clone()),
+            Path(profile.id.clone()),
+            ConnectInfo("127.0.0.1:41000".parse().unwrap()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response_text(response).await;
+        let lang = state.locales.default_lang();
+        assert!(
+            html.contains("detail.example.com"),
+            "the preview must show the proxy line: {html}"
+        );
+        assert!(
+            !html.contains(lang.t("prof.preview_empty")),
+            "a non-empty preview must not claim the output is empty: {html}"
+        );
+        assert!(
+            html.contains(&format!("{} <b>1</b>", lang.t("prof.stats_dupes"))),
+            "two links, one fingerprint is one duplicate: {html}"
+        );
+    }
+
+    /// An empty base64 preview (no proxies) says the output is empty
+    /// instead of rendering a silent blank block.
+    #[tokio::test]
+    async fn profile_detail_notes_an_empty_preview() {
+        let (_dir, state) = test_state().await;
+        let pool = state.pool.clone();
+        let now = now_ts();
+        let profile = Profile {
+            id: "profEmptyPrev".into(),
+            slug: None,
+            access_token: None,
+            name: "empty-preview".into(),
+            output_format: OutputFormat::Base64,
+            pipeline: None,
+            countries: Vec::new(),
+            include_unknown_country: false,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        profiles::create(&pool, &profile).await.unwrap();
+
+        let response = profile_detail(
+            State(state.clone()),
+            Path(profile.id.clone()),
+            ConnectInfo("127.0.0.1:41000".parse().unwrap()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response_text(response).await;
+        let lang = state.locales.default_lang();
+        assert!(
+            html.contains(lang.t("prof.preview_empty")),
+            "an empty base64 preview must say so: {html}"
+        );
     }
 
     fn test_lang() -> Lang {

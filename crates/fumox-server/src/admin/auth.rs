@@ -1906,4 +1906,193 @@ mod tests {
         assert_eq!(form_field(body, "empty").as_deref(), Some(""));
         assert_eq!(form_field(body, "missing"), None);
     }
+
+    /// The session TTL must be the expiry carried by the cookie: `now + ttl`,
+    /// not a product or a difference that a fresh cookie's MAC still signs.
+    #[test]
+    fn issued_session_expiry_is_now_plus_the_ttl() {
+        let key = derive_key(b"test", "token");
+        let before = fumox_core::models::now_ts();
+        let value = issue_session(&key, Duration::from_secs(3600), 0);
+        let after = fumox_core::models::now_ts();
+        let expires = verify_session(&key, &value, 0)
+            .expect("a freshly issued session must verify under the same epoch");
+        assert!(
+            expires >= before + 3600 && expires <= after + 3600,
+            "the cookie expiry must be now + ttl ({}..{}), got {expires}",
+            before + 3600,
+            after + 3600
+        );
+    }
+
+    /// Only the scheme-default ports (80 and 443) match an absent port; any
+    /// other spelled-out port is a different origin.
+    #[test]
+    fn same_port_accepts_only_scheme_defaults_when_one_side_is_absent() {
+        assert!(same_port(None, Some(80)), "http default spelled on Host");
+        assert!(same_port(Some(80), None));
+        assert!(same_port(None, Some(443)), "https default spelled on Host");
+        assert!(same_port(Some(443), None));
+        assert!(
+            !same_port(None, Some(8081)),
+            "a non-default spelled port is a different origin"
+        );
+        assert!(!same_port(Some(8081), None));
+        assert!(same_port(Some(8081), Some(8081)));
+        assert!(!same_port(Some(8081), Some(8082)));
+        assert!(same_port(None, None));
+    }
+
+    /// `authority_parts` keeps IPv6 brackets apart from a port, treats a bare
+    /// unbracketed IPv6 literal as a host without port, and falls back to the
+    /// whole authority when the port side is not a valid number.
+    #[test]
+    fn authority_parts_parses_brackets_and_rejects_malformed_authorities() {
+        assert_eq!(authority_parts("[::1]:8081"), Some(("::1", Some(8081))));
+        assert_eq!(authority_parts("[::1]"), Some(("::1", None)));
+        assert_eq!(
+            authority_parts("panel.example.com:8081"),
+            Some(("panel.example.com", Some(8081)))
+        );
+        assert_eq!(
+            authority_parts("panel.example.com"),
+            Some(("panel.example.com", None))
+        );
+        // Unbracketed (technically illegal) IPv6 literal: no port split
+        assert_eq!(authority_parts("::1"), Some(("::1", None)));
+        // The port side is not digits/empty/host is empty: whole authority
+        assert_eq!(
+            authority_parts("panel.example.com:abc"),
+            Some(("panel.example.com:abc", None))
+        );
+        assert_eq!(
+            authority_parts("panel.example.com:"),
+            Some(("panel.example.com:", None))
+        );
+        assert_eq!(authority_parts(":8081"), Some((":8081", None)));
+        // Bracketed IPv6 with different ports is a different origin
+        let mut h = HeaderMap::new();
+        h.insert("origin", "http://[::1]:8081".parse().unwrap());
+        h.insert("host", "[::1]:9999".parse().unwrap());
+        assert!(cross_site_context(&Method::POST, &h));
+    }
+
+    /// The login screen points the token field at its hint; only a failed
+    /// attempt points it at the error too and marks the field invalid.
+    #[tokio::test]
+    async fn login_page_marks_the_token_field_invalid_only_after_a_failed_attempt() {
+        use http_body_util::BodyExt;
+
+        let (_dir, state) = crate::admin::test_admin_state(
+            fumox_core::config::AdminConfig {
+                enabled: true,
+                token: TOKEN.to_string(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await;
+        let app = crate::admin::router(state);
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/admin/login?lang=en", "", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&html);
+        assert!(
+            html.contains(r#"aria-describedby="token-hint""#),
+            "the fresh login screen must point the token field at its hint: {html:.800}"
+        );
+        assert!(
+            !html.contains(r#"aria-invalid="true""#),
+            "a fresh login screen must not mark the token field invalid: {html:.800}"
+        );
+
+        let response = app
+            .oneshot(request("POST", "/admin/login", "token=wrong", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = response.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&html);
+        assert!(
+            html.contains(r#"aria-describedby="login-error token-hint""#),
+            "the failed attempt must point the token field at the error and the hint: {html:.800}"
+        );
+        assert!(
+            html.contains(r#"aria-invalid="true""#),
+            "the failed attempt must mark the token field invalid: {html:.800}"
+        );
+    }
+
+    /// `csrf_protect` tells an oversized body apart from a body that could not
+    /// be read: the first names the limit, the second the stream failure.
+    #[tokio::test]
+    async fn csrf_protect_separates_oversized_from_unreadable_bodies() {
+        use http_body_util::BodyExt;
+
+        let (_dir, state) = crate::admin::test_admin_state(
+            fumox_core::config::AdminConfig {
+                enabled: true,
+                token: TOKEN.to_string(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await;
+        let app = crate::admin::router(state);
+
+        // csrf_protect runs behind require_auth on /admin/logout: carry a
+        // real session so the request reaches the body inspection
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/admin/login",
+                &format!("token={TOKEN}"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let cookie = format!("{}; fumox_lang=en", cookie_from(&response));
+
+        // One byte over MAX_BODY_BYTES: the length limit is named
+        let mut req = request("POST", "/admin/logout", "", Some(&cookie));
+        *req.body_mut() = axum::body::Body::from(vec![b'x'; MAX_BODY_BYTES + 1]);
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("request body too large"),
+            "an oversized body must name the limit: {body}"
+        );
+        assert!(
+            !body.contains("could not be read"),
+            "an oversized body must not be reported as unreadable: {body}"
+        );
+
+        // A body stream failing for another reason: unreadable, not too large
+        let failing = axum::body::Body::from_stream(futures_util::stream::once(async {
+            Err::<bytes::Bytes, std::io::Error>(std::io::Error::other("stream broke"))
+        }));
+        let mut req = request("POST", "/admin/logout", "", Some(&cookie));
+        *req.body_mut() = failing;
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("the request body could not be read"),
+            "a failed body stream must be reported as unreadable: {body}"
+        );
+        assert!(
+            !body.contains("request body too large"),
+            "a failed body stream must not be blamed on the size limit: {body}"
+        );
+    }
 }

@@ -549,6 +549,89 @@ mod tests {
 
         assert!(delete(&pool, "prf1aaaaaaa").await.unwrap());
         assert!(get(&pool, "prf1aaaaaaa").await.unwrap().is_none());
+        // A missing row reports `false`: callers branch on "deleted" vs
+        // "was already gone", so a blanket `true` cannot stand in
+        assert!(!delete(&pool, "prf1aaaaaaa").await.unwrap());
+        assert!(!delete(&pool, "prfZzzzzzzz").await.unwrap());
+    }
+
+    /// `get_by_slug` resolves the exact slug and reports an unknown slug as
+    /// `None` (not an error): the admin uniqueness check and the import path
+    /// both rely on that distinction.
+    #[tokio::test]
+    async fn get_by_slug_finds_the_row_and_misses_cleanly() {
+        let (_dir, pool) = temp_pool().await;
+        let profile = sample_profile("prf7ccccccc");
+        create(&pool, &profile).await.unwrap();
+        let found = get_by_slug(&pool, "slug-prf7ccccccc")
+            .await
+            .unwrap()
+            .expect("the created slug must resolve");
+        assert_eq!(found.id, "prf7ccccccc");
+        assert!(get_by_slug(&pool, "no-such-slug").await.unwrap().is_none());
+    }
+
+    /// `toggle_enabled` flips the stored flag and returns the new state with
+    /// a fresh stamp; an unknown id is `NotFound` instead of a fabricated
+    /// result, and the flip is persisted for the next read.
+    #[tokio::test]
+    async fn toggle_enabled_flips_and_stamps_the_row() {
+        let (_dir, pool) = temp_pool().await;
+        let mut profile = sample_profile("prf8ddddddd");
+        profile.enabled = true;
+        profile.created_at = 1;
+        profile.updated_at = 1;
+        create(&pool, &profile).await.unwrap();
+
+        let (enabled, updated_at) = toggle_enabled(&pool, &profile.id).await.unwrap();
+        assert!(!enabled, "enabled=true must flip to false");
+        assert!(
+            updated_at > 1,
+            "the toggle must stamp updated_at: {updated_at}"
+        );
+        let stored = get(&pool, &profile.id).await.unwrap().unwrap();
+        assert!(!stored.enabled);
+        assert_eq!(stored.updated_at, updated_at);
+
+        let (enabled, _) = toggle_enabled(&pool, &profile.id).await.unwrap();
+        assert!(enabled, "a second toggle must flip back to true");
+        assert!(get(&pool, &profile.id).await.unwrap().unwrap().enabled);
+
+        assert!(matches!(
+            toggle_enabled(&pool, "prfZzzzzzzz").await,
+            Err(crate::Error::NotFound(_))
+        ));
+    }
+
+    /// `list` filters by `enabled_only` and restores creation order; an
+    /// empty table produces an empty list rather than an error.
+    #[tokio::test]
+    async fn list_filters_enabled_only_and_orders_by_created_at() {
+        let (_dir, pool) = temp_pool().await;
+        assert!(list(&pool, false).await.unwrap().is_empty());
+        assert!(list(&pool, true).await.unwrap().is_empty());
+        for (id, enabled, created_at) in [
+            ("prf9eeeeeee", false, 20),
+            ("prfAaaaaaab", true, 30),
+            ("prfBaaaaaac", true, 10),
+        ] {
+            let mut profile = sample_profile(id);
+            profile.enabled = enabled;
+            profile.created_at = created_at;
+            profile.updated_at = created_at;
+            create(&pool, &profile).await.unwrap();
+        }
+        let ids = |profiles: Vec<Profile>| -> Vec<String> {
+            profiles.into_iter().map(|p| p.id).collect()
+        };
+        assert_eq!(
+            ids(list(&pool, false).await.unwrap()),
+            vec!["prfBaaaaaac", "prf9eeeeeee", "prfAaaaaaab"]
+        );
+        assert_eq!(
+            ids(list(&pool, true).await.unwrap()),
+            vec!["prfBaaaaaac", "prfAaaaaaab"]
+        );
     }
 
     /// A token that matches one profile's slug and another profile's id

@@ -73,6 +73,58 @@ fn num(value: i64) -> Value {
     Value::Number(value.into())
 }
 
+/// What a scheme's credential must look like for the engine config, and
+/// the problem to report when it does not.
+#[derive(Clone, Copy)]
+enum CredentialRule {
+    /// A non-empty secret: the uuid, the password.
+    Secret(&'static str),
+    /// `cipher:password` — both halves are required.
+    Pair(&'static str),
+    /// `user:pass` — the pair is optional (an anonymous proxy is valid),
+    /// but a one-sided one is malformed.
+    OptionalPair(&'static str),
+}
+
+/// The credential rule of every scheme whose engine config carries one. A
+/// scheme absent from the table is complete with any credential, or none.
+const CREDENTIAL_RULES: &[(Scheme, CredentialRule)] = &[
+    (Scheme::Vless, CredentialRule::Secret("missing uuid")),
+    (Scheme::Vmess, CredentialRule::Secret("missing uuid")),
+    (Scheme::Trojan, CredentialRule::Secret("missing password")),
+    (
+        Scheme::Hysteria2,
+        CredentialRule::Secret("missing password"),
+    ),
+    (Scheme::Snell, CredentialRule::Secret("missing password")),
+    (Scheme::AnyTls, CredentialRule::Secret("missing password")),
+    (
+        Scheme::Ss,
+        CredentialRule::Pair("missing cipher or password"),
+    ),
+    (
+        Scheme::Socks5,
+        CredentialRule::OptionalPair("missing username or password"),
+    ),
+];
+
+/// The credential rule of a scheme; `None` when the engine config does not
+/// read a credential for it.
+fn credential_rule(scheme: Scheme) -> Option<CredentialRule> {
+    CREDENTIAL_RULES
+        .iter()
+        .find(|(known, _)| *known == scheme)
+        .map(|(_, rule)| *rule)
+}
+
+/// Whether the credential is a complete `left:right` pair, both halves
+/// non-empty.
+fn is_complete_pair(credential: &str) -> bool {
+    credential
+        .split_once(':')
+        .is_some_and(|(left, right)| !left.is_empty() && !right.is_empty())
+}
+
 /// The required credential field a scheme's entry must carry for the
 /// engine config, as a short problem description; `None` when the entry is
 /// complete. meow-rs (mihomo) refuses a config whose proxy carries no
@@ -82,22 +134,12 @@ fn num(value: i64) -> Value {
 /// anonymous proxy is valid); only a one-sided `user:pass` is malformed.
 pub fn required_field_problem(entry: &ProxyEntry) -> Option<&'static str> {
     let credential = entry.credential.trim();
-    match entry.scheme {
-        Scheme::Vless | Scheme::Vmess if credential.is_empty() => Some("missing uuid"),
-        Scheme::Trojan | Scheme::Hysteria2 | Scheme::Snell | Scheme::AnyTls
-            if credential.is_empty() =>
-        {
-            Some("missing password")
+    match credential_rule(entry.scheme)? {
+        CredentialRule::Secret(problem) => credential.is_empty().then_some(problem),
+        CredentialRule::Pair(problem) => (!is_complete_pair(credential)).then_some(problem),
+        CredentialRule::OptionalPair(problem) => {
+            (credential.contains(':') && !is_complete_pair(credential)).then_some(problem)
         }
-        Scheme::Ss => match credential.split_once(':') {
-            Some((cipher, password)) if !cipher.is_empty() && !password.is_empty() => None,
-            _ => Some("missing cipher or password"),
-        },
-        Scheme::Socks5 => match credential.split_once(':') {
-            Some(("", _)) | Some((_, "")) => Some("missing username or password"),
-            _ => None,
-        },
-        _ => None,
     }
 }
 

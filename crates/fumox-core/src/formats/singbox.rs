@@ -797,4 +797,69 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["outbounds"].as_array().unwrap().len(), 0);
     }
+
+    /// Plain vmess TCP has no transport block. The plain-HTTP header
+    /// obfuscation is requested by `type: http`, not merely by the scheme
+    /// being vmess.
+    #[test]
+    fn vmess_plain_tcp_emits_no_transport() {
+        let json = r#"{"v":"2","ps":"n","add":"h.example.com","port":"443","id":"uuid-4","aid":"0","scy":"auto","net":"tcp"}"#;
+        let line = format!("vmess://{}", b64(json.as_bytes()));
+        let e = parse(&line);
+        let v = entry_to_outbound(&e).unwrap();
+        assert!(
+            v.field("transport").is_none(),
+            "plain vmess tcp must not emit a transport: {:?}",
+            v.field("transport")
+        );
+    }
+
+    /// A gRPC service name falls back to `path` only for vmess, whose
+    /// spellings put it there; for vless/trojan `path` belongs to the
+    /// HTTP/ws transports and must not become a gRPC service name.
+    #[test]
+    fn grpc_service_name_reads_path_only_for_vmess() {
+        let vmess = entry(
+            Scheme::Vmess,
+            "uuid-5",
+            &[("network", "grpc"), ("path", "svc-from-path")],
+        );
+        let v = entry_to_outbound(&vmess).unwrap();
+        let transport = v.field("transport").unwrap();
+        assert_eq!(transport.str_field("type"), Some("grpc"));
+        assert_eq!(transport.str_field("service_name"), Some("svc-from-path"));
+
+        let vless = entry(
+            Scheme::Vless,
+            "uuid-5",
+            &[("network", "grpc"), ("path", "/not-a-service")],
+        );
+        let v = entry_to_outbound(&vless).unwrap();
+        let transport = v.field("transport").unwrap();
+        assert_eq!(transport.str_field("type"), Some("grpc"));
+        assert!(
+            transport.field("service_name").is_none(),
+            "vless path must not become a gRPC service name: {transport:?}"
+        );
+    }
+
+    /// A Clash-input node carries the WebSocket `Host` header inside the
+    /// nested `ws-opts.headers` block; the writer has to read it out.
+    #[test]
+    fn clash_ws_opts_nested_host_maps_to_transport_header() {
+        let e = entry(
+            Scheme::Vless,
+            "uuid-7",
+            &[
+                ("network", "ws"),
+                ("ws-opts", "{path: /ws, headers: {Host: ws.example.com}}"),
+            ],
+        );
+        let v = entry_to_outbound(&e).unwrap();
+        let transport = v.field("transport").unwrap();
+        assert_eq!(transport.str_field("type"), Some("ws"));
+        assert_eq!(transport.str_field("path"), Some("/ws"));
+        let headers = transport.field("headers").unwrap();
+        assert_eq!(headers.str_field("Host"), Some("ws.example.com"));
+    }
 }

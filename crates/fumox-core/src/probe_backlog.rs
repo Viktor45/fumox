@@ -930,4 +930,271 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn deep_queue_requires_more_than_twenty_times_the_sample() {
+        let cfg = cfg_with(50, 60, 60);
+        let at_limit = backlog(1_000, 0, &cfg);
+        assert!(
+            !factor_keys(&at_limit).contains(&"deep_queue"),
+            "{:?}",
+            factor_keys(&at_limit)
+        );
+        let past_limit = backlog(1_001, 0, &cfg);
+        assert!(
+            factor_keys(&past_limit).contains(&"deep_queue"),
+            "{:?}",
+            factor_keys(&past_limit)
+        );
+
+        // A one-row sample means a tiny queue is still below the 20x trigger;
+        // a divided threshold (sample / 20 == 0) would fire on any row.
+        let tiny = backlog(1, 0, &cfg_with(1, 60, 60));
+        assert!(
+            !factor_keys(&tiny).contains(&"deep_queue"),
+            "{:?}",
+            factor_keys(&tiny)
+        );
+    }
+
+    #[test]
+    fn due_overflow_requires_more_than_five_times_the_sample() {
+        let cfg = cfg_with(50, 60, 60);
+        let at_limit = backlog(100, 250, &cfg);
+        assert!(
+            !factor_keys(&at_limit).contains(&"due_overflow"),
+            "{:?}",
+            factor_keys(&at_limit)
+        );
+        let past_limit = backlog(100, 251, &cfg);
+        assert!(
+            factor_keys(&past_limit).contains(&"due_overflow"),
+            "{:?}",
+            factor_keys(&past_limit)
+        );
+
+        // sample=1, due=1 is below 5x; a divided threshold (1 / 5 == 0)
+        // would fire on it.
+        let tiny = backlog(0, 1, &cfg_with(1, 60, 60));
+        assert!(
+            !factor_keys(&tiny).contains(&"due_overflow"),
+            "{:?}",
+            factor_keys(&tiny)
+        );
+    }
+
+    #[test]
+    fn stale_oldest_requires_age_strictly_past_eighty_percent() {
+        let mut cfg = cfg_with(50, 60, 60);
+        cfg.queue_stale_days = 5;
+        let stale_after = 5 * 86_400 * 4 / 5; // 345 600 s
+
+        let at_limit = compute_backlog(
+            &BacklogInputs {
+                quarantine_count: 1,
+                due_count: 0,
+                oldest_quarantined_age_secs: Some(stale_after),
+                ..BacklogInputs::default()
+            },
+            &cfg,
+        );
+        assert!(
+            !factor_keys(&at_limit).contains(&"stale_oldest"),
+            "{:?}",
+            factor_keys(&at_limit)
+        );
+        assert_eq!(at_limit.level, BacklogLevel::Ok);
+
+        let past_limit = compute_backlog(
+            &BacklogInputs {
+                quarantine_count: 1,
+                due_count: 0,
+                oldest_quarantined_age_secs: Some(stale_after + 1),
+                ..BacklogInputs::default()
+            },
+            &cfg,
+        );
+        assert!(
+            factor_keys(&past_limit).contains(&"stale_oldest"),
+            "{:?}",
+            factor_keys(&past_limit)
+        );
+        assert_eq!(past_limit.level, BacklogLevel::Danger);
+    }
+
+    #[test]
+    fn heartbeat_dead_requires_age_strictly_past_threshold() {
+        // `cfg_with` keeps the default beat period (30 s -> 90 s threshold).
+        let cfg = cfg_with(50, 60, 60);
+        let at_threshold = compute_backlog(
+            &BacklogInputs {
+                heartbeat_age_secs: Some(90),
+                ..BacklogInputs::default()
+            },
+            &cfg,
+        );
+        assert!(
+            !factor_keys(&at_threshold).contains(&"heartbeat_dead"),
+            "{:?}",
+            factor_keys(&at_threshold)
+        );
+        assert_eq!(at_threshold.level, BacklogLevel::Ok);
+
+        let past_threshold = compute_backlog(
+            &BacklogInputs {
+                heartbeat_age_secs: Some(91),
+                ..BacklogInputs::default()
+            },
+            &cfg,
+        );
+        assert!(
+            factor_keys(&past_threshold).contains(&"heartbeat_dead"),
+            "{:?}",
+            factor_keys(&past_threshold)
+        );
+        assert_eq!(past_threshold.level, BacklogLevel::Danger);
+    }
+
+    #[test]
+    fn period_rec_requires_strictly_less_than_eighty_percent_of_interval() {
+        let cfg = ProbeConfig {
+            sample_size: 100,
+            cycle_interval_secs: 60,
+            backlog_target_drain_minutes: 15,
+            connect_timeout_secs: 10,
+            tls_timeout_secs: 10,
+            concurrency: 64,
+            ..ProbeConfig::default()
+        };
+        // 950 / 50 -> 19 cycles, ceil(900 / 19) = 48 == 60 * 8 / 10 exactly:
+        // a 20 % cut is not "less than 80 %", so no period rec is printed.
+        let at_margin = backlog(950, 50, &cfg);
+        assert_eq!(
+            rec_pairs(&at_margin),
+            Vec::<(&str, String)>::new(),
+            "required_period == 48 is the margin boundary"
+        );
+        // 1000 / 50 -> 20 cycles, ceil(900 / 20) = 45 < 48: the rec fires.
+        assert_eq!(
+            rec_pairs(&backlog(1_000, 50, &cfg)),
+            vec![("cycle_interval_secs", "45".to_string())]
+        );
+    }
+
+    #[test]
+    fn drain_over_target_requires_strictly_exceeding_the_target() {
+        let cfg = cfg_with(50, 60, 38);
+        // q=800, due=50: drain_minutes == 38 exactly (see the guide example).
+        let at_target = backlog(800, 50, &cfg);
+        assert_eq!(
+            factor_keys(&at_target),
+            vec!["all_ok"],
+            "{:?}",
+            factor_keys(&at_target)
+        );
+        assert_eq!(at_target.level, BacklogLevel::Ok);
+
+        let over = backlog(800, 50, &cfg_with(50, 60, 37));
+        assert!(
+            factor_keys(&over).contains(&"drain_over_target"),
+            "{:?}",
+            factor_keys(&over)
+        );
+        assert_eq!(over.level, BacklogLevel::Warning);
+    }
+
+    #[test]
+    fn sample_size_rec_respects_the_twenty_percent_margin_at_equality() {
+        let cfg = ProbeConfig {
+            sample_size: 50,
+            cycle_interval_secs: 60,
+            backlog_target_drain_minutes: 15,
+            connect_timeout_secs: 10,
+            tls_timeout_secs: 10,
+            concurrency: 64,
+            ..ProbeConfig::default()
+        };
+        // q=900, due=60: required = 60 and 60 * 5 == 50 * 6 exactly -> no rec.
+        assert_eq!(
+            rec_pairs(&backlog(900, 60, &cfg)),
+            Vec::<(&str, String)>::new(),
+            "required == 1.2 * sample is the margin boundary"
+        );
+        // q=910, due=61: required = 61 and 61 * 5 > 50 * 6 -> the rec fires.
+        assert_eq!(
+            rec_pairs(&backlog(910, 61, &cfg)),
+            vec![("sample_size", "61".to_string())]
+        );
+    }
+
+    #[test]
+    fn sample_rec_requires_a_strict_drain_improvement() {
+        let cfg = ProbeConfig {
+            sample_size: 50,
+            cycle_interval_secs: 60,
+            backlog_target_drain_minutes: 1,
+            connect_timeout_secs: 10,
+            tls_timeout_secs: 10,
+            concurrency: 64,
+            ..ProbeConfig::default()
+        };
+        // q=62, due=61: required = 61, and with_sample(61) drains in 2 min,
+        // the same as drain_now -> raising the sample buys nothing.
+        assert_eq!(
+            rec_pairs(&backlog(62, 61, &cfg)),
+            vec![("cycle_interval_secs", "30".to_string())],
+            "the sample rec must require a strictly lower drain"
+        );
+    }
+
+    #[test]
+    fn escalate_picks_the_highest_level() {
+        use BacklogLevel::*;
+        assert_eq!(Ok.escalate(Ok), Ok);
+        assert_eq!(Ok.escalate(Warning), Warning);
+        assert_eq!(Warning.escalate(Ok), Warning);
+        assert_eq!(Warning.escalate(Warning), Warning);
+        assert_eq!(Warning.escalate(Danger), Danger);
+        assert_eq!(Danger.escalate(Warning), Danger);
+        assert_eq!(Ok.escalate(Danger), Danger);
+        assert_eq!(Danger.escalate(Ok), Danger);
+        assert_eq!(Danger.escalate(Danger), Danger);
+    }
+
+    #[test]
+    fn hard_factors_are_not_overwritten_by_the_soft_state_branch() {
+        let cfg = cfg_with(50, 60, 60);
+        // `due_overflow` fires and the 38 min drain fits the 60 min target:
+        // the hard factor stands and the level stays Warning, not Ok/all_ok.
+        let silent = backlog(800, 800, &cfg);
+        assert_eq!(factor_keys(&silent), vec!["due_overflow"]);
+        assert_eq!(silent.level, BacklogLevel::Warning);
+
+        // `deep_queue` fires and the drain exceeds the target: no soft
+        // `drain_over_target` on top of the hard factor.
+        let over = backlog(4_000, 50, &cfg);
+        assert_eq!(factor_keys(&over), vec!["deep_queue"]);
+        assert_eq!(over.level, BacklogLevel::Warning);
+    }
+
+    #[test]
+    fn concurrency_rec_requires_lane_to_exceed_the_interval() {
+        let cfg = ProbeConfig {
+            sample_size: 1,
+            cycle_interval_secs: 20,
+            backlog_target_drain_minutes: 1,
+            connect_timeout_secs: 10,
+            tls_timeout_secs: 10,
+            concurrency: 1,
+            ..ProbeConfig::default()
+        };
+        // lane_secs == 20 == cycle_interval_secs: the lane already fits the
+        // period, so no concurrency rec even though the drain is over target.
+        let diag = backlog(100, 100, &cfg);
+        assert_eq!(
+            rec_pairs(&diag),
+            Vec::<(&str, String)>::new(),
+            "lane == interval is not over the period"
+        );
+    }
 }

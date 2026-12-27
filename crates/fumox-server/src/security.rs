@@ -999,4 +999,171 @@ mod tests {
         assert!(limiter.allow("never-seen").await);
         assert!(!limiter.allow("never-seen").await);
     }
+
+    /// Regression: under `both`, an all-trusted `Forwarded` chain beside an
+    /// `X-Forwarded-For` that names a client must defer to the XFF client.
+    /// Deleting the `(Client, TrustedChain)` arm collapses that pair onto
+    /// the shared peer bucket.
+    #[test]
+    fn an_exhausted_forwarded_chain_defers_to_the_xff_client() {
+        let trusted: Vec<ipnet::IpNet> =
+            vec!["2.2.2.2/32".parse().unwrap(), "10.0.0.0/8".parse().unwrap()];
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "9.9.9.9".parse().unwrap());
+        headers.insert(
+            header::FORWARDED,
+            "for=10.0.0.8, for=10.0.0.9".parse().unwrap(),
+        );
+        assert_eq!(
+            client_key(peer(), &headers, &trusted, TrustedHeader::Both).0,
+            "9.9.9.9".parse::<IpAddr>().unwrap(),
+            "an all-trusted Forwarded chain must defer to the XFF that names a client"
+        );
+    }
+
+    /// Regression: `_hidden`/`unknown` mark the entry opaque and stop its
+    /// parameter list; a malformed element repeating `for=` after the
+    /// opaque marker must not smuggle a client address in.
+    #[test]
+    fn an_opaque_forwarded_entry_ignores_a_repeated_for_parameter() {
+        for value in [
+            "for=_hidden;for=9.9.9.9",
+            "for=unknown;for=9.9.9.9",
+            "for=\"_hidden\";for=9.9.9.9",
+        ] {
+            let h = fwd(value);
+            assert_eq!(
+                key_forwarded(&h),
+                peer().ip(),
+                "opaque entry must stay opaque: {value}"
+            );
+        }
+    }
+
+    /// Regression: the suppresser list stays capped at the warn budget.
+    #[test]
+    fn suppressed_summary_names_at_most_the_warn_budget() {
+        let window = Duration::from_secs(60);
+        let mut log = WarnRegistry::new(window, 16, 2);
+        let t0 = Instant::now();
+        for i in 0..5 {
+            log.should_warn(&format!("k{i}"), t0);
+        }
+        // The first two keys use the budget; the next three are suppressed
+        let (warn, summary) = log.should_warn("k5", t0 + window);
+        assert!(warn);
+        let summary = summary.expect("suppressed keys must summarise");
+        assert_eq!(summary.suppressed_total, 3);
+        assert_eq!(
+            summary.suppressed.len(),
+            2,
+            "the summary may name no more keys than the warn budget"
+        );
+    }
+
+    /// Regression: a clean rollover hands back no summary (never an empty
+    /// one), so callers do not log a sentence about nothing.
+    #[test]
+    fn a_clean_rollover_reports_no_summary() {
+        let window = Duration::from_secs(60);
+        let mut log = WarnRegistry::new(window, 16, 10);
+        let t0 = Instant::now();
+        let (warn, summary) = log.should_warn("a", t0);
+        assert!(warn);
+        assert!(summary.is_none());
+        let (warn, summary) = log.should_warn("b", t0 + window);
+        assert!(warn);
+        assert!(
+            summary.is_none(),
+            "a window that suppressed nothing has no summary"
+        );
+    }
+
+    /// Regression: the window rolls over at exactly its duration, not only
+    /// strictly after it.
+    #[test]
+    fn window_rolls_over_exactly_when_the_window_elapses() {
+        let window = Duration::from_secs(60);
+        let mut log = WarnRegistry::new(window, 16, 1);
+        let t0 = Instant::now();
+        assert!(log.should_warn("a", t0).0);
+        let (warn, _) = log.should_warn("b", t0 + window);
+        assert!(warn, "the window must roll at exactly its duration");
+    }
+
+    /// Regression: a key's quiet window ends at exactly its duration.
+    #[test]
+    fn a_key_warns_again_exactly_when_its_quiet_window_elapses() {
+        let window = Duration::from_secs(60);
+        let mut log = WarnRegistry::new(window, 16, 10);
+        let t0 = Instant::now();
+        assert!(log.should_warn("k", t0).0);
+        assert!(!log.should_warn("k", t0 + Duration::from_secs(59)).0);
+        let (warn, _) = log.should_warn("k", t0 + window);
+        assert!(
+            warn,
+            "the key's quiet window must end exactly at its duration"
+        );
+    }
+
+    /// Regression: tracking evicts the oldest key, not the newest one.
+    #[test]
+    fn tracked_eviction_drops_the_oldest_key() {
+        let window = Duration::from_secs(60);
+        let mut log = WarnRegistry::new(window, 2, 10);
+        let t0 = Instant::now();
+        log.track("oldest", t0);
+        log.track("middle", t0);
+        log.track("newest", t0);
+        assert!(
+            !log.seen.contains_key("oldest"),
+            "the oldest key must be evicted"
+        );
+        assert!(log.seen.contains_key("middle"));
+        assert!(log.seen.contains_key("newest"));
+        assert_eq!(log.order.len(), 2);
+    }
+
+    /// Regression: the limiter reports the window it was built with (the
+    /// horizon the shared-peer-bucket warning deduplicates on).
+    #[test]
+    fn rate_limiter_reports_its_configured_window() {
+        let window = Duration::from_secs(60);
+        let limiter = RateLimiter::new(5, window);
+        assert_eq!(limiter.window(), window);
+        let mut_cap = Duration::from_secs(30);
+        let limiter = RateLimiter::with_capacity(5, mut_cap, 16);
+        assert_eq!(limiter.window(), mut_cap);
+    }
+
+    /// Regression: a refusal names the remaining window, not a one-second
+    /// spin (and never panics subtracting the window from `now`).
+    #[tokio::test]
+    async fn rate_limiter_refusal_names_the_remaining_window() {
+        let window = Duration::from_secs(60);
+        let limiter = RateLimiter::new(1, window);
+        assert!(limiter.allow("ip1").await);
+        let retry_after = limiter.check("ip1").await.unwrap_err();
+        assert!(
+            (2..=60).contains(&retry_after),
+            "Retry-After must name the remaining window, got {retry_after}"
+        );
+    }
+
+    /// Regression: the shared-peer-bucket warning remembers the key it
+    /// warned for, so the next request inside the window is not warned
+    /// again.
+    #[test]
+    fn warn_shared_peer_bucket_remembers_the_key_for_the_window() {
+        let key = "security-test-peer-bucket-dedup-key";
+        let window = Duration::from_secs(60);
+        warn_shared_peer_bucket(key, window);
+        let seen = PEER_BUCKET_WARNS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            seen.contains_key(key),
+            "the warned key must be remembered to deduplicate the next warn"
+        );
+    }
 }

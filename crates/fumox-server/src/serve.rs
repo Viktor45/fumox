@@ -3175,6 +3175,11 @@ mod tests {
             // inside it
             let after = fumox_core::models::now_ts();
             assert!(
+                cached.fresh_until > after,
+                "{uri}: a fresh render must not be born stale: fresh_until {} vs now {after}",
+                cached.fresh_until
+            );
+            assert!(
                 cached.fresh_until <= after + RENDER_FRESHNESS_CAP_SECS,
                 "{uri}: a retired proxy would stay served for {} s, the health bound is {RENDER_FRESHNESS_CAP_SECS}",
                 cached.fresh_until - after
@@ -4052,5 +4057,333 @@ mod tests {
             .await
             .unwrap();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// The admin preview renders exactly what `/sub` would serve, decoding
+    /// a base64 profile so operators see readable lines instead of the blob.
+    #[tokio::test]
+    async fn preview_sub_returns_rendered_lines_and_decodes_base64() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        let plain = make_profile(&state, "profPrev00000", &["srcA0000000"]).await;
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+        set_status(&state, Some("h1.example.com"), ProxyStatus::Alive).await;
+
+        let lines = preview_sub(&state, &plain, 10).await.unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("h1.example.com")),
+            "the preview must carry the rendered proxy line: {lines:?}"
+        );
+
+        let b64 = make_profile_with_format(
+            &state,
+            "profB6400000",
+            &["srcA0000000"],
+            OutputFormat::Base64,
+        )
+        .await;
+        let lines = preview_sub(&state, &b64, 10).await.unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("vless://") && l.contains("h1.example.com")),
+            "a base64 profile preview must be decoded to readable lines: {lines:?}"
+        );
+    }
+
+    /// The cache claim's source scope names the profile's member sources,
+    /// not an empty or placeholder list.
+    #[tokio::test]
+    async fn member_source_ids_returns_the_profile_member_sources() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        make_source(&state, "srcB0000000").await;
+        let profile = make_profile(&state, "profMem000000", &["srcB0000000", "srcA0000000"]).await;
+        let mut ids = member_source_ids(&state, &profile.id).await;
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["srcA0000000".to_string(), "srcB0000000".to_string()]
+        );
+    }
+
+    /// A clean render has nothing to report as skipped on either endpoint:
+    /// no `X-Fumox-Skipped` header (not even zero) and no warning.
+    #[tokio::test]
+    async fn render_endpoints_omit_the_skipped_header_when_every_entry_is_expressible() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        make_profile(&state, "profSkip00000", &["srcA0000000"]).await;
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+        set_status(&state, None, ProxyStatus::Alive).await;
+
+        let app = router(state);
+        for uri in ["/sub/profSkip00000", "/src/srcA0000000"] {
+            let (status, headers, _) = get(app.clone(), uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(header_str(&headers, "x-fumox-skipped"), None, "{uri}");
+            assert_eq!(header_str(&headers, "x-fumox-warning"), None, "{uri}");
+        }
+    }
+
+    /// A Clash document with nothing skipped carries no skipped-count
+    /// comment: a zero would claim entries were lost.
+    #[tokio::test]
+    async fn a_clash_profile_without_skipped_entries_carries_no_skipped_comment() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        make_profile_with_format(
+            &state,
+            "profClash0000",
+            &["srcA0000000"],
+            OutputFormat::Clash,
+        )
+        .await;
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+        set_status(&state, None, ProxyStatus::Alive).await;
+
+        let (status, headers, body) = get(router(state), "/sub/profClash0000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_str(&headers, "x-fumox-skipped"), None);
+        assert!(
+            !body.starts_with("# skipped:"),
+            "no skipped count to report: {body:?}"
+        );
+    }
+
+    /// The profile's explicit `sort` wins over a member source's sort.
+    #[tokio::test]
+    async fn profile_sort_wins_over_a_source_sort() {
+        let (_dir, state) = test_state().await;
+        let mut source = make_source(&state, "srcA0000000").await;
+        source.pipeline = Some(serde_json::json!({
+            "version": 1,
+            "sort": { "by": "name", "desc": true }
+        }));
+        sources::update_settings(&state.pool, &source)
+            .await
+            .unwrap();
+        let mut profile = make_profile(&state, "profSort00000", &["srcA0000000"]).await;
+        profile.pipeline = Some(serde_json::json!({
+            "version": 1,
+            "sort": { "by": "name" }
+        }));
+        profiles::update(&state.pool, &profile).await.unwrap();
+        ingest(
+            &state,
+            "srcA0000000",
+            &[
+                entry("z", "h1.example.com", 443),
+                entry("a", "h2.example.com", 443),
+            ],
+        )
+        .await;
+        set_status(&state, None, ProxyStatus::Alive).await;
+
+        let (status, _, body) = get(router(state), "/sub/profSort00000").await;
+        assert_eq!(status, StatusCode::OK);
+        let ascending = body.find("h2.example.com").expect("entry a");
+        let descending = body.find("h1.example.com").expect("entry z");
+        assert!(
+            ascending < descending,
+            "the profile's ascending sort must beat the source's descending one: {body:?}"
+        );
+    }
+
+    /// The profile-level cap bounds the whole merged list, even when each
+    /// member's own pipeline carries the same cap.
+    #[tokio::test]
+    async fn profile_limit_caps_the_merged_list_across_sources() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        make_source(&state, "srcB0000000").await;
+        let mut profile =
+            make_profile(&state, "profLim200000", &["srcA0000000", "srcB0000000"]).await;
+        profile.pipeline = Some(serde_json::json!({
+            "version": 1,
+            "limit": { "count": 2 }
+        }));
+        profiles::update(&state.pool, &profile).await.unwrap();
+        ingest(
+            &state,
+            "srcA0000000",
+            &[
+                entry("a1", "h1.example.com", 443),
+                entry("a2", "h2.example.com", 443),
+                entry("a3", "h3.example.com", 443),
+            ],
+        )
+        .await;
+        ingest(
+            &state,
+            "srcB0000000",
+            &[
+                entry("b1", "h4.example.com", 443),
+                entry("b2", "h5.example.com", 443),
+                entry("b3", "h6.example.com", 443),
+            ],
+        )
+        .await;
+        set_status(&state, None, ProxyStatus::Alive).await;
+
+        let (status, _, body) = get(router(state), "/sub/profLim200000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            proxy_lines(&body),
+            2,
+            "the profile cap must bound the merged list, not each source: {body:?}"
+        );
+    }
+
+    /// A published render failure carries Retry-After only on a retryable
+    /// 503; an upstream status is the upstream's answer.
+    #[test]
+    fn retryable_render_error_attaches_retry_after_only_to_503() {
+        let busy = retryable_render_error(StatusCode::SERVICE_UNAVAILABLE, "busy");
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let retry_after = busy
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        assert_eq!(
+            retry_after,
+            Some(RENDER_RETRY_AFTER_SECS),
+            "a 503 verdict must name its retry horizon"
+        );
+        let upstream = retryable_render_error(StatusCode::BAD_GATEWAY, "upstream is down");
+        assert_eq!(upstream.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            upstream.headers().get(header::RETRY_AFTER),
+            None,
+            "an upstream status must not grow a retry hint"
+        );
+    }
+
+    /// Corrupt rows are counted and the first failure is remembered for the
+    /// summary log; repeated rows increment the count.
+    #[test]
+    fn skipped_rows_count_and_keep_the_first_failure() {
+        let mut skipped = SkippedRows::default();
+        skipped.note(7, "bad row");
+        skipped.note(9, "second bad row");
+        assert_eq!(skipped.count, 2);
+        assert_eq!(skipped.first_id, Some(7));
+        assert_eq!(skipped.first_error.as_deref(), Some("bad row"));
+    }
+
+    /// The skipped-rows summary is one warn per render, naming the count and
+    /// the first failure; a clean render stays silent.
+    #[test]
+    fn skipped_rows_log_emits_one_summary_line() {
+        let (make_writer, captured) = fumox_core::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        crate::test_support::stabilize_callsite_interests();
+        tracing::callsite::rebuild_interest_cache();
+
+        let mut skipped = SkippedRows::default();
+        skipped.log();
+        let clean = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(!clean.contains("proxy rows skipped"), "{clean}");
+
+        skipped.note(42, "boom");
+        skipped.log();
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("proxy rows skipped during rendering"),
+            "the summary must be logged: {logs}"
+        );
+        assert!(logs.contains("boom") && logs.contains("42"), "{logs}");
+    }
+
+    /// The public refusal/auth-failure logs coalesce per client key per
+    /// window: the entry points drive the shared registries, so a repeat
+    /// inside the window stays quiet.
+    #[test]
+    fn public_rate_limit_and_auth_failure_logs_coalesce_per_client() {
+        assert!(should_warn_rate_limit("198.51.100.61"));
+        assert!(!should_warn_rate_limit("198.51.100.61"));
+        assert!(should_warn_auth_failure("198.51.100.62"));
+        assert!(!should_warn_auth_failure("198.51.100.62"));
+
+        log_rate_limit_refusal("198.51.100.63");
+        assert!(
+            !should_warn_rate_limit("198.51.100.63"),
+            "log_rate_limit_refusal must consume the client's warn slot"
+        );
+        log_auth_failure("198.51.100.64", "profile access token");
+        assert!(
+            !should_warn_auth_failure("198.51.100.64"),
+            "log_auth_failure must consume the client's warn slot"
+        );
+    }
+
+    /// The shared-peer-bucket warning fires only when a trusted proxy's
+    /// forwarding walks degrade the key to the peer; an ordinary peer key
+    /// (no trusted proxy configured) is the designed outcome and stays quiet.
+    #[tokio::test]
+    async fn shared_peer_bucket_warns_only_for_a_degraded_key() {
+        let (make_writer, captured) = fumox_core::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(make_writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        crate::test_support::stabilize_callsite_interests();
+        tracing::callsite::rebuild_interest_cache();
+
+        let send = |app: Router, peer: &str, xff: Option<&str>| {
+            let peer = peer.to_string();
+            let xff = xff.map(str::to_string);
+            async move {
+                let mut request = Request::builder()
+                    .uri("/sub/missing")
+                    .body(Body::empty())
+                    .unwrap();
+                if let Some(xff) = xff {
+                    request
+                        .headers_mut()
+                        .insert("x-forwarded-for", xff.parse().unwrap());
+                }
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        // No trusted proxy configured: the peer address is the key by
+        // design, not a degraded bucket
+        let (_dir, state) = test_state().await;
+        assert_eq!(
+            send(router(state), "192.0.2.77:41000", None).await,
+            StatusCode::NOT_FOUND
+        );
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("degraded to the shared peer bucket"),
+            "a designed peer key must not warn: {logs}"
+        );
+
+        // A trusted peer whose forwarding header names no client falls
+        // back to the shared peer bucket: warn naming the key
+        let (_dir2, mut state) = state_with_limits(PublicRateLimits::unlimited()).await;
+        state.trusted_cidrs = vec!["2.2.2.7/32".parse().unwrap()];
+        state.trusted_header = fumox_core::config::TrustedHeader::Xff;
+        assert_eq!(
+            send(router(state), "2.2.2.7:41000", None).await,
+            StatusCode::NOT_FOUND
+        );
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("degraded to the shared peer bucket"),
+            "a trusted-peer fallback must warn: {logs}"
+        );
     }
 }

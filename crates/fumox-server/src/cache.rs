@@ -1058,4 +1058,55 @@ mod tests {
         assert!(caches.processed_get("sub:p1").await.is_none());
         assert!(caches.processed_get("sub:p2").await.is_some());
     }
+
+    /// A key invalidated once keeps generation > 0. A background re-render
+    /// claimed after that invalidation must still store: the guard hands back
+    /// the generation read at claim time, not a constant.
+    #[tokio::test]
+    async fn revalidation_after_an_invalidation_still_stores() {
+        let caches = Caches::new();
+        let now = fumox_core::models::now_ts();
+        caches.processed_invalidate("sub:p1").await;
+        assert_eq!(caches.generation("sub:p1"), 1);
+        let claim = caches
+            .try_start_revalidate("sub:p1")
+            .await
+            .expect("an empty key is revalidatable");
+        let stored = caches
+            .processed_put_guarded(
+                "sub:p1",
+                Arc::new(rendered(now + 3600, &["s1"])),
+                claim.generation(),
+            )
+            .await;
+        assert!(
+            stored.is_some(),
+            "a render claimed after the invalidation must fill the cache"
+        );
+        assert!(caches.processed_get("sub:p1").await.is_some());
+    }
+
+    /// The inline (cache-miss) path must do the same: a key invalidated once
+    /// has generation > 0, so the guard cannot hand back a constant zero or
+    /// the next cold render is refused forever.
+    #[tokio::test]
+    async fn inline_render_after_an_invalidation_still_stores() {
+        let caches = Caches::new();
+        let now = fumox_core::models::now_ts();
+        caches.processed_invalidate("sub:p1").await;
+        assert_eq!(caches.generation("sub:p1"), 1);
+        let claim = claim_inline(&caches, "sub:p1", &["s1"]).await;
+        let stored = caches
+            .processed_put_guarded(
+                "sub:p1",
+                Arc::new(rendered(now + 3600, &["s1"])),
+                claim.generation(),
+            )
+            .await;
+        assert!(
+            stored.is_some(),
+            "a cold render claimed after the invalidation must fill the cache"
+        );
+        assert!(caches.processed_get("sub:p1").await.is_some());
+    }
 }

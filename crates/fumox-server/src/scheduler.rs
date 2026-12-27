@@ -2694,4 +2694,322 @@ mod tests {
             "the fetch went to the URL the row carries now"
         );
     }
+
+    /// The forced-refresh spacing is a hard minimum: the first request is
+    /// accepted and stamped, a request closer than the interval is refused
+    /// without moving the stamp, a request exactly at the interval is
+    /// accepted, and the spacing is per source.
+    #[tokio::test]
+    async fn the_forced_refresh_spacing_is_enforced_on_the_boundary() {
+        let state = SchedulerState::new(4);
+        let min = FORCED_REFRESH_MIN_INTERVAL_SECS;
+        assert!(
+            state.allow_forced_refresh("srcSpacing0", 1_000).await,
+            "the first forced refresh is accepted"
+        );
+        assert!(
+            !state
+                .allow_forced_refresh("srcSpacing0", 1_000 + min - 1)
+                .await,
+            "a request inside the minimum interval is refused"
+        );
+        assert!(
+            !state
+                .allow_forced_refresh("srcSpacing0", 1_000 + min - 1)
+                .await,
+            "a refused request must not move the accepted stamp"
+        );
+        assert!(
+            state.allow_forced_refresh("srcSpacing0", 1_000 + min).await,
+            "a request exactly at the minimum interval is accepted"
+        );
+        assert!(
+            state
+                .allow_forced_refresh("srcSpacing0", 1_000 + 2 * min + 1)
+                .await,
+            "a request past the interval is accepted"
+        );
+        assert!(
+            state.allow_forced_refresh("srcOther000", 1_000).await,
+            "the spacing is per source"
+        );
+    }
+
+    /// The ingest budget is the fetch's worst case (connect plus read per
+    /// attempt, one more attempt than retries) capped at the fetcher's own
+    /// ceiling, plus the headroom for the permit wait and database work.
+    #[test]
+    fn the_ingest_budget_adds_the_timeouts_per_attempt() {
+        let zero_retries = FetchConfig {
+            connect_timeout_secs: 5,
+            read_timeout_secs: 10,
+            max_retries: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            ingest_budget(&zero_retries),
+            Duration::from_secs(5 + 10 + 120),
+            "one attempt plus the headroom"
+        );
+        let two_retries = FetchConfig {
+            connect_timeout_secs: 5,
+            read_timeout_secs: 10,
+            max_retries: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            ingest_budget(&two_retries),
+            Duration::from_secs((5 + 10) * 3 + 120),
+            "three attempts plus the headroom"
+        );
+        let huge = FetchConfig {
+            connect_timeout_secs: 100,
+            read_timeout_secs: 100,
+            max_retries: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            ingest_budget(&huge),
+            Duration::from_secs(180 + 120),
+            "the fetch part is capped at the fetcher's own budget"
+        );
+    }
+
+    /// The in-flight id list is what the shutdown path logs: it must name
+    /// exactly the sources still marked, not a placeholder.
+    #[tokio::test]
+    async fn in_flight_ids_lists_the_marked_sources() {
+        let state = SchedulerState::new(4);
+        let first = state
+            .acquire_source("srcInFlight1")
+            .await
+            .expect("first acquire succeeds");
+        let second = state
+            .acquire_source("srcInFlight2")
+            .await
+            .expect("second acquire succeeds");
+        let mut ids = state.in_flight_ids().await;
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["srcInFlight1".to_string(), "srcInFlight2".to_string()],
+            "the list names the in-flight sources"
+        );
+        drop(first);
+        drop(second);
+        for _ in 0..10 {
+            if state.in_flight_ids().await.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            state.in_flight_ids().await.is_empty(),
+            "released marks leave the list"
+        );
+    }
+
+    /// The rendering invalidation condition is the sum of all three
+    /// reconcile changes: an ingest that only updated rows, or updated and
+    /// removed rows, must still drop the rendered outputs naming the source.
+    #[tokio::test]
+    async fn an_update_or_removal_alone_invalidates_renderings() {
+        let caches = Caches::new();
+        let events = EventBus::new();
+        let stats = |inserted: usize, updated: usize, removed: usize| {
+            fumox_core::repo::proxies::ReconciliationStats {
+                inserted,
+                updated,
+                unlinked: 0,
+                removed,
+                inserted_ids: Vec::new(),
+            }
+        };
+        let cases = [
+            (1usize, 1usize, 0usize, "insert and update"),
+            (0, 1, 1, "update and remove"),
+            (0, 1, 0, "update only"),
+            (0, 0, 1, "remove only"),
+        ];
+        for (index, (inserted, updated, removed, label)) in cases.into_iter().enumerate() {
+            let key = format!("sub:stats{index}");
+            seed_rendering(&caches, &key, "srcStats000").await;
+            report_ingested(
+                &caches,
+                &events,
+                "srcStats000",
+                0,
+                0,
+                &stats(inserted, updated, removed),
+                None,
+            )
+            .await;
+            assert!(
+                caches.processed_get(&key).await.is_none(),
+                "{label}: a non-zero reconcile must drop the rendered output"
+            );
+        }
+    }
+
+    /// A storage fault is this process's own error and must be logged at
+    /// ERROR level; upstream failures stay warnings.
+    #[tokio::test]
+    async fn a_storage_failure_is_logged_as_an_error() {
+        let events = EventBus::new();
+        let (_guard, captured) = capture_logs(tracing::Level::ERROR);
+        report_failure(
+            &events,
+            "srcStore000",
+            &crate::ingest::IngestOutcome::StorageFailed {
+                message: "database refused the write".into(),
+                duration_ms: 7,
+            },
+        );
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("source ingest failed") && logs.contains("srcStore000"),
+            "a storage failure must be logged at ERROR: {logs}"
+        );
+    }
+
+    /// The re-read debug line fires only when the row actually changed
+    /// between the snapshot and the permit; the fresh row is returned in
+    /// both cases.
+    #[tokio::test]
+    async fn reread_source_logs_only_a_changed_row() {
+        let pool = test_pool().await;
+        let source = test_source("srcReread000", "https://example.com/sub".into(), 3600, None);
+        sources::create(&pool, &source).await.unwrap();
+        let stored = sources::get(&pool, &source.id)
+            .await
+            .unwrap()
+            .expect("the created row exists");
+        let (_guard, captured) = capture_logs(tracing::Level::DEBUG);
+
+        let unchanged = reread_source(&pool, stored.clone())
+            .await
+            .expect("the row exists");
+        assert_eq!(unchanged.updated_at, stored.updated_at);
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("the source row changed while queued"),
+            "an unchanged row must not be logged as changed: {logs}"
+        );
+
+        let edited_at = stored.updated_at + 1000;
+        sqlx::query("UPDATE sources SET updated_at = ? WHERE id = ?")
+            .bind(edited_at)
+            .bind(&stored.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let changed = reread_source(&pool, stored.clone())
+            .await
+            .expect("the row exists");
+        assert_eq!(changed.updated_at, edited_at);
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("the source row changed while queued"),
+            "a changed row must be logged: {logs}"
+        );
+    }
+
+    /// A retention tick on a free slot runs the retention pass detached:
+    /// rows past the window are deleted.
+    #[tokio::test]
+    async fn a_retention_tick_runs_the_retention_pass() {
+        let pool = test_pool().await;
+        sources::create(
+            &pool,
+            &test_source("srcRetTick0", "https://example.com/sub".into(), 3600, None),
+        )
+        .await
+        .unwrap();
+        let now = fumox_core::models::now_ts();
+        for fetched_at in [now - 40 * 86_400, now] {
+            fetch_log::insert(
+                &pool,
+                &fetch_log::FetchLogEntry {
+                    source_id: "srcRetTick0",
+                    fetched_at,
+                    ok: true,
+                    http_status: None,
+                    bytes: None,
+                    proxies_found: None,
+                    error: None,
+                    error_class: None,
+                },
+                fetch_log::FetchTiming::default(),
+            )
+            .await
+            .unwrap();
+        }
+        let (env, _state, _events) = test_env(pool.clone(), test_fetch_config()).await;
+        let mut slot = SweepSlot::new();
+        spawn_retention_tick(&mut slot, &env, test_retention());
+        let purged = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if fetch_log::count_all(&pool).await.unwrap() == 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(purged.is_ok(), "the tick must run the retention pass");
+    }
+
+    /// A geo backfill tick on a free slot spawns both geo walks: the host
+    /// geo walk and the egress geo walk announce themselves (here both
+    /// resolvers are inactive, which the walks log at debug).
+    #[tokio::test]
+    async fn a_geo_backfill_tick_spawns_both_walks() {
+        let pool = test_pool().await;
+        let (env, _state, _events) = test_env(pool, test_fetch_config()).await;
+        let (_guard, captured) = capture_logs(tracing::Level::DEBUG);
+        let mut slot = SweepSlot::new();
+        spawn_geo_backfill_tick(&mut slot, &env);
+        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+                if logs.contains("geo resolver inactive, skipping geo backfill")
+                    && logs.contains("geo resolver inactive, skipping egress geo backfill")
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            observed.is_ok(),
+            "both geo backfill tasks must be spawned by the tick"
+        );
+    }
+
+    /// A panicking background task is reported as a warning instead of
+    /// dying silently.
+    #[tokio::test]
+    async fn a_panicking_background_task_is_reported() {
+        let (_guard, captured) = capture_logs(tracing::Level::WARN);
+        let handle = tokio::spawn(async {
+            panic!("background task blew up");
+        });
+        watch_task(handle, "scheduler test task");
+        let reported = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+                if logs.contains("background task panicked") && logs.contains("scheduler test task")
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            reported.is_ok(),
+            "the panic must be reported through tracing"
+        );
+    }
 }

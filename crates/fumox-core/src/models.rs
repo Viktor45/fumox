@@ -819,6 +819,16 @@ mod tests {
     }
 
     #[test]
+    fn falsy_toggle_vocabulary_is_0_false_no_off() {
+        for falsy in ["0", "false", "no", "off", " FALSE ", "Off"] {
+            assert!(is_falsy_toggle(falsy), "{falsy:?} must be falsy");
+        }
+        for truthy in ["1", "true", "yes", "on", "", " disabled"] {
+            assert!(!is_falsy_toggle(truthy), "{truthy:?} must not be falsy");
+        }
+    }
+
+    #[test]
     fn country_code_parse_normalizes_to_two_uppercase_letters() {
         for raw in ["de", "DE", " De ", "dE"] {
             assert_eq!(
@@ -830,6 +840,12 @@ mod tests {
         for raw in ["", " ", "D", "DEU", "D1", "ДE", "D-E"] {
             assert_eq!(CountryCode::parse(raw), None, "{raw:?} must be refused");
         }
+    }
+
+    #[test]
+    fn country_code_as_str_returns_the_normalized_code() {
+        let code = CountryCode::parse(" de ").expect("two ASCII letters must parse");
+        assert_eq!(code.as_str(), "DE");
     }
 
     #[test]
@@ -1030,6 +1046,48 @@ mod tests {
             |s| s.as_str(),
             "deployed",
         );
+        check("IpFamily", IpFamily::all(), |f| f.as_str(), "ipv5");
+        check("Encoding", Encoding::all(), |e| e.as_str(), "gzip");
+        check("InputFormat", InputFormat::all(), |f| f.as_str(), "yaml");
+        check("OutputFormat", OutputFormat::all(), |f| f.as_str(), "json");
+    }
+
+    /// Every `FromStr` error quotes the full `all()` list: the operator sees
+    /// the accepted vocabulary, not an empty or invented placeholder.
+    #[test]
+    fn from_str_errors_list_every_known_wire_name() {
+        fn check<T>(label: &str, values: &[T], name: impl Fn(&T) -> &'static str, unknown: &str)
+        where
+            T: std::str::FromStr,
+            T::Err: std::fmt::Display,
+        {
+            let err = unknown
+                .parse::<T>()
+                .err()
+                .unwrap_or_else(|| panic!("{label}: {unknown:?} must be refused"));
+            let message = err.to_string();
+            assert!(
+                message.contains(unknown),
+                "{label}: the error must name the value: {message}"
+            );
+            let expected = values.iter().map(&name).collect::<Vec<_>>().join(", ");
+            assert!(
+                message.contains(&expected),
+                "{label}: the error must list {expected:?}: {message}"
+            );
+            assert!(
+                !message.contains("xyzzy"),
+                "{label}: the error must not invent a placeholder: {message}"
+            );
+        }
+
+        check(
+            "ProxyStatus",
+            ProxyStatus::all(),
+            |s| s.as_str(),
+            "deployed",
+        );
+        check("ErrorClass", ErrorClass::all(), |c| c.as_str(), "bogus");
         check("IpFamily", IpFamily::all(), |f| f.as_str(), "ipv5");
         check("Encoding", Encoding::all(), |e| e.as_str(), "gzip");
         check("InputFormat", InputFormat::all(), |f| f.as_str(), "yaml");

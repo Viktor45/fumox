@@ -2037,6 +2037,140 @@ async fn the_fetch_journal_offers_and_filters_the_storage_error_class() {
     assert!(!other.contains("database is locked"), "{other:.600}");
 }
 
+/// The source select of the journal marks exactly the source the
+/// `source` filter names, and marks none when no filter is set: the
+/// operator sees which source the rows belong to, and a stale `selected`
+/// attribute cannot leak onto the other options.
+#[tokio::test]
+async fn the_fetch_journal_marks_only_the_filtered_source_selected() {
+    let (_dir, state) = test_state(1000).await;
+    let pool = state.pool.clone();
+    for (id, slug) in [("srcSelA0001", "sel-a"), ("srcSelB0001", "sel-b")] {
+        let source = test_source(id, slug);
+        fumox_core::repo::sources::create(&pool, &source)
+            .await
+            .unwrap();
+    }
+    let app = router(state.clone());
+    let cookie = login(&app).await;
+    async fn fetch_page(app: &axum::Router, cookie: &str, query: &str) -> String {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/admin/logs/fetch{query}"),
+                "",
+                Some(cookie),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_text(response).await
+    }
+
+    // No filter: the select offers both sources and selects none of them
+    let plain = fetch_page(&app, &cookie, "").await;
+    assert!(
+        !plain.contains(r#"<option value="srcSelA0001" selected"#),
+        "{plain:.600}"
+    );
+    assert!(
+        !plain.contains(r#"<option value="srcSelB0001" selected"#),
+        "{plain:.600}"
+    );
+
+    // Filtered by source A: A is selected and B is not
+    let filtered = fetch_page(&app, &cookie, "?source=srcSelA0001").await;
+    assert!(
+        filtered.contains(r#"<option value="srcSelA0001" selected"#),
+        "{filtered:.600}"
+    );
+    assert!(
+        !filtered.contains(r#"<option value="srcSelB0001" selected"#),
+        "{filtered:.600}"
+    );
+}
+
+/// The error-class select of the journal offers the schema's classes
+/// once each, selects exactly the class the `class` filter names
+/// (including a value outside the schema), and selects nothing when the
+/// filter is empty.
+#[tokio::test]
+async fn the_fetch_journal_class_select_selects_exactly_the_filtered_class() {
+    let (_dir, state) = test_state(1000).await;
+    let app = router(state.clone());
+    let cookie = login(&app).await;
+    async fn fetch_page(app: &axum::Router, cookie: &str, query: &str) -> String {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/admin/logs/fetch{query}"),
+                "",
+                Some(cookie),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_text(response).await
+    }
+    fn class_select(html: &str) -> String {
+        let start = html
+            .find(r#"<select id="log-class""#)
+            .expect("the error-class select must be on the page");
+        let close = html[start..]
+            .find("</select>")
+            .expect("the error-class select must be closed");
+        html[start..start + close].to_string()
+    }
+    fn selected_options(html: &str) -> Vec<&str> {
+        html.split(r#"<option value=""#)
+            .skip(1)
+            .filter_map(|rest| {
+                let (value, rest) = rest.split_once('"')?;
+                let (tag_rest, _) = rest.split_once('>')?;
+                tag_rest
+                    .split_whitespace()
+                    .any(|attr| attr == "selected")
+                    .then_some(value)
+            })
+            .collect()
+    }
+
+    // No class filter: the schema's classes plus the "all" option, none
+    // selected, and no stray empty option
+    let plain = class_select(&fetch_page(&app, &cookie, "").await);
+    assert_eq!(
+        plain.matches(r#"<option value=""#).count(),
+        fumox_core::models::ErrorClass::all().len() + 1,
+        "{plain}"
+    );
+    assert!(selected_options(&plain).is_empty(), "{plain}");
+
+    // A known class filter: exactly one option, the named class, selected
+    let storage = class_select(&fetch_page(&app, &cookie, "?class=storage").await);
+    assert_eq!(
+        storage.matches(r#"<option value="storage""#).count(),
+        1,
+        "{storage}"
+    );
+    assert_eq!(selected_options(&storage), vec!["storage"], "{storage}");
+
+    // An unknown class (an old link, a hand-typed ?class=) stays visible
+    // as the selected option even though the schema does not know it
+    let unknown = class_select(&fetch_page(&app, &cookie, "?class=legacy-class").await);
+    assert_eq!(
+        unknown.matches(r#"<option value="legacy-class""#).count(),
+        1,
+        "{unknown}"
+    );
+    assert_eq!(
+        selected_options(&unknown),
+        vec!["legacy-class"],
+        "{unknown}"
+    );
+}
+
 #[tokio::test]
 async fn source_headers_with_control_characters_are_rejected() {
     let (_dir, state) = test_state(1000).await;
@@ -9421,4 +9555,271 @@ async fn a_preset_asks_before_it_replaces_the_rules() {
         html.contains(r#"<div id="ped-preview" role="status" aria-live="polite">"#),
         "the preview of the result must be announced: {html:.400}"
     );
+}
+
+// --- Mutation-triage regression tests (unit 99d31d2ea0dc1f01) ---
+
+/// `serve_base` omits a port only when it is the default of the scheme that
+/// was actually chosen: 80 for http, 443 for https. Every other pair keeps
+/// the explicit port.
+#[test]
+fn mut_triage_serve_base_omits_only_the_schemes_own_default_port() {
+    let bind: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    let trusted_peer: SocketAddr = "2.2.2.2:41000".parse().unwrap();
+    let trusted: Vec<ipnet::IpNet> = vec!["2.2.2.2/32".parse().unwrap()];
+    let call = |host: &str, xfp: Option<&str>| {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, host.parse().unwrap());
+        if let Some(proto) = xfp {
+            h.insert(
+                header::HeaderName::from_static("x-forwarded-proto"),
+                proto.parse().unwrap(),
+            );
+        }
+        serve_base(
+            bind,
+            trusted_peer,
+            &h,
+            &trusted,
+            TrustedHeader::Xff,
+            &host_gate::HostAllowlist::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(call("vpn.example.com:80", None), "http://vpn.example.com");
+    assert_eq!(
+        call("vpn.example.com:443", None),
+        "http://vpn.example.com:443"
+    );
+    assert_eq!(
+        call("vpn.example.com:443", Some("https")),
+        "https://vpn.example.com"
+    );
+    assert_eq!(
+        call("vpn.example.com:80", Some("https")),
+        "https://vpn.example.com:80"
+    );
+    assert_eq!(
+        call("vpn.example.com:8443", Some("https")),
+        "https://vpn.example.com:8443"
+    );
+}
+
+/// A trusted `Forwarded` header that does not carry `proto=https` must stay
+/// http: the scheme is not https just because some other element differs
+/// from the literal `https`.
+#[test]
+fn mut_triage_request_is_https_forwarded_proto_http_stays_false() {
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::FORWARDED,
+        "for=10.0.0.1;proto=http".parse().unwrap(),
+    );
+    assert!(!request_is_https(
+        trusted_peer(),
+        &h,
+        &trusted_v4(),
+        TrustedHeader::Forwarded
+    ));
+    let mut h = HeaderMap::new();
+    h.insert(header::FORWARDED, "for=10.0.0.1".parse().unwrap());
+    assert!(!request_is_https(
+        trusted_peer(),
+        &h,
+        &trusted_v4(),
+        TrustedHeader::Forwarded
+    ));
+}
+
+/// The host gate accepts an allowlisted host forwarded by a *trusted* proxy
+/// (`X-Forwarded-Host`), and rejects both a forwarded host outside the
+/// allowlist and any forwarded host claimed by an untrusted peer.
+#[tokio::test]
+async fn mut_triage_admin_host_gate_accepts_only_a_trusted_forwarded_host() {
+    let mut admin = admin_config(1000);
+    admin.allowed_hosts = vec!["panel.example.com".to_string()];
+    admin.trust_proxy_ips = vec!["2.2.2.2/32".to_string()];
+    admin.trust_proxy_header = TrustedHeader::Xff;
+    let (_dir, state) = test_admin_state(admin, Default::default()).await;
+    let app = router(state);
+
+    let gate_request = |host: &str, xfh: &str, peer: &str| {
+        let mut r = request("GET", "/admin/login", "", None);
+        r.headers_mut().insert(header::HOST, host.parse().unwrap());
+        r.headers_mut()
+            .insert("x-forwarded-host", xfh.parse().unwrap());
+        r.extensions_mut()
+            .insert(ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
+        r
+    };
+
+    // Trusted proxy rewrote Host to its upstream name; the forwarded host
+    // names the allowlisted panel host
+    let response = app
+        .clone()
+        .oneshot(gate_request(
+            "upstream.internal",
+            "panel.example.com",
+            "2.2.2.2:41000",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a trusted proxy's allowlisted forwarded host must be accepted"
+    );
+
+    // Trusted proxy, but the forwarded host is not allowlisted either
+    let response = app
+        .clone()
+        .oneshot(gate_request(
+            "evil.example",
+            "evil.example",
+            "2.2.2.2:41000",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Untrusted peer forging the forwarded host: the trust gate must hold
+    let response = app
+        .clone()
+        .oneshot(gate_request(
+            "evil.example",
+            "panel.example.com",
+            "9.9.9.9:41000",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// `session_ttl_hours` is hours: the cookie lifetime is `hours * 3600`, not
+/// an additive offset.
+#[tokio::test]
+async fn mut_triage_session_ttl_is_hours_times_3600() {
+    let mut admin = admin_config(1000);
+    admin.session_ttl_hours = 5;
+    let (_dir, state) = test_admin_state(admin, Default::default()).await;
+    assert_eq!(
+        state.session_ttl(),
+        std::time::Duration::from_secs(5 * 3600)
+    );
+}
+
+/// The admin token accessor returns the live configured token, and the
+/// session/CSRF HMAC keys are derived from it with their own purpose tags.
+/// A token rotation through the live refresh moves both keys at once.
+#[tokio::test]
+async fn mut_triage_admin_token_and_derived_keys_follow_the_live_token() {
+    let (_dir, state) = test_state(1000).await;
+    assert_eq!(state.admin_token(), TOKEN);
+    assert_eq!(
+        state.session_key(),
+        auth::derive_key(b"fumox-admin-session", TOKEN)
+    );
+    assert_eq!(
+        state.csrf_key(),
+        auth::derive_key(b"fumox-admin-csrf", TOKEN)
+    );
+    assert_ne!(state.session_key(), state.csrf_key());
+
+    let _cfg_dir = refresh_from_written_config(
+        &state,
+        "token-rotation",
+        "[admin]\ntoken = \"rotated-admin-token\"\n",
+    );
+    assert_eq!(state.admin_token(), "rotated-admin-token");
+    assert_eq!(
+        state.session_key(),
+        auth::derive_key(b"fumox-admin-session", "rotated-admin-token")
+    );
+    assert_eq!(
+        state.csrf_key(),
+        auth::derive_key(b"fumox-admin-csrf", "rotated-admin-token")
+    );
+}
+
+/// `csrf_for` derives the CSRF token from the session cookie in the headers.
+#[tokio::test]
+async fn mut_triage_csrf_for_derives_the_token_from_the_session_cookie() {
+    let (_dir, state) = test_state(1000).await;
+    let session = "session-cookie-value";
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        format!("{}={session}", auth::SESSION_COOKIE)
+            .parse()
+            .unwrap(),
+    );
+    let token = state.csrf_for(&headers);
+    assert_eq!(token, auth::csrf_token(&state.csrf_key(), session));
+    assert!(!token.is_empty());
+    assert_eq!(
+        state.csrf_for(&HeaderMap::new()),
+        auth::csrf_token(&state.csrf_key(), "")
+    );
+}
+
+/// The typed accessors return the values held in the live config, not the
+/// block defaults, for every section they expose.
+#[tokio::test]
+async fn mut_triage_typed_accessors_return_non_default_live_config_values() {
+    let database = fumox_core::config::DatabaseConfig {
+        busy_timeout_ms: 12345,
+        ..Default::default()
+    };
+    assert_ne!(database, fumox_core::config::DatabaseConfig::default());
+    let fetch = fumox_core::config::FetchConfig {
+        max_retries: 9,
+        user_agent: "custom-agent/1.0".to_string(),
+        ..Default::default()
+    };
+    assert_ne!(fetch, fumox_core::config::FetchConfig::default());
+    let geo = fumox_core::config::GeoConfig {
+        enabled: false,
+        cache_max_entries: 777,
+        ..Default::default()
+    };
+    assert_ne!(geo, fumox_core::config::GeoConfig::default());
+    let meow = fumox_core::config::MeowConfig {
+        api_addr: "127.0.0.1:19090".to_string(),
+        ..Default::default()
+    };
+    assert_ne!(meow, fumox_core::config::MeowConfig::default());
+    let retention = fumox_core::config::RetentionConfig {
+        probe_results_days: 99,
+        ..Default::default()
+    };
+    assert_ne!(retention, fumox_core::config::RetentionConfig::default());
+    let log = fumox_core::config::LogConfig {
+        server: fumox_core::config::LogLevel::Debug,
+        ..Default::default()
+    };
+    assert_ne!(log, fumox_core::config::LogConfig::default());
+    let network = fumox_core::config::NetworkConfig {
+        dns_timeout_secs: 42,
+        ..Default::default()
+    };
+    assert_ne!(network, fumox_core::config::NetworkConfig::default());
+
+    let config = fumox_core::AppConfig {
+        database: database.clone(),
+        fetch: fetch.clone(),
+        geo: geo.clone(),
+        meow: meow.clone(),
+        retention: retention.clone(),
+        log: log.clone(),
+        network: network.clone(),
+        ..Default::default()
+    };
+    let (_dir, state) = admin_state_on_tmp_db(config).await;
+    assert_eq!(state.database(), database);
+    assert_eq!(state.fetch(), fetch);
+    assert_eq!(state.geo_config(), geo);
+    assert_eq!(state.meow(), meow);
+    assert_eq!(state.retention(), retention);
+    assert_eq!(state.log(), log);
+    assert_eq!(state.network(), network);
 }

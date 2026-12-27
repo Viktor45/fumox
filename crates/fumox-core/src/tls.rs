@@ -32,3 +32,20 @@ pub fn install_crypto_provider() {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn install_crypto_provider_installs_process_default_and_is_idempotent() {
+        super::install_crypto_provider();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "install_crypto_provider must leave a process-wide rustls provider installed"
+        );
+        super::install_crypto_provider();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "repeated install must keep the already-installed provider"
+        );
+    }
+}

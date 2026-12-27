@@ -2226,4 +2226,439 @@ mod tests {
             fingerprints.len()
         );
     }
+    // ---- mutation-triage regression tests (unit c00de417f662586a) ----
+
+    /// An escaped backslash inside a double-quoted scalar is consumed as
+    /// part of the escape: the quote it precedes does NOT close the scalar,
+    /// so a `*`-shaped line behind it stays literal text. A doubled
+    /// backslash, by contrast, leaves the closing quote live.
+    #[test]
+    fn escaped_backslash_in_double_quotes_does_not_blind_the_scanner() {
+        // `key: "a\"` : the escaped quote keeps the scalar open, the
+        // multi-line quoted scalar swallows the alias-shaped line (valid
+        // YAML, the alias is never re-materialized)
+        assert!(
+            reject_yaml_aliases("key: \"a\\\"\n *a\n").is_ok(),
+            "escaped quote must keep the scalar open"
+        );
+        // `key: "a\\"` : the doubled backslash is consumed, the final
+        // quote closes, the alias on the next line is visible
+        assert!(
+            reject_yaml_aliases("key: \"a\\\\\"\nnext: *a\n").is_err(),
+            "doubled backslash must leave the closing quote live"
+        );
+    }
+
+    /// A closing double quote returns the scanner to plain-text mode: an
+    /// alias after the quoted scalar is still an alias.
+    #[test]
+    fn closing_double_quote_does_not_blind_the_scanner() {
+        for payload in ["key: \"v\"\nnext: *a\n", "key: \"v\" *a\n"] {
+            assert!(
+                reject_yaml_aliases(payload).is_err(),
+                "must reject: {payload:?}"
+            );
+        }
+    }
+
+    /// A single-quoted scalar closes on its own closing quote even when
+    /// plain bytes precede it, and stays open across a `''` escape pair;
+    /// an alias behind the real close is visible, an alias inside the
+    /// scalar is literal text.
+    #[test]
+    fn single_quoted_scalar_closes_on_its_quote() {
+        for payload in ["key: 'x'\nnext: *a\n", "key: 'x' *a\n"] {
+            assert!(
+                reject_yaml_aliases(payload).is_err(),
+                "must reject: {payload:?}"
+            );
+        }
+        // the `*` sits after a space (token boundary) but inside the
+        // scalar: literal text, the payload must keep parsing
+        assert!(
+            reject_yaml_aliases("password: 'a *b'\n").is_ok(),
+            "quoted star must stay literal"
+        );
+    }
+
+    /// A doubled quote inside a single-quoted scalar is an escape pair:
+    /// the scanner skips both bytes and only the final quote closes the
+    /// scalar, so an alias behind it is still caught, and a scalar that
+    /// never closes swallows the lines behind it.
+    #[test]
+    fn doubled_quote_escape_looks_forward() {
+        for payload in ["key: 'it''s' *a\n", "key: 'it''s'\nnext: *a\n"] {
+            assert!(
+                reject_yaml_aliases(payload).is_err(),
+                "must reject: {payload:?}"
+            );
+        }
+        // `'x\'` : the backslash is an ordinary character in a
+        // single-quoted scalar, so the following quote CLOSES the scalar;
+        // the next line's alias is visible and must be rejected
+        assert!(
+            reject_yaml_aliases("key: 'x\\'\nnext: *a\n").is_err(),
+            "backslash does not escape the closing quote"
+        );
+        // `'x''` (no backslash): the pair is the escape, the scalar stays
+        // open, the alias behind it is literal text
+        assert!(
+            reject_yaml_aliases("key: 'x''\nnext: *a\n").is_ok(),
+            "escape pair keeps the scalar open"
+        );
+        // `'a''b` never closes: the multi-line scalar swallows the
+        // alias-shaped line (valid YAML, no re-materialization)
+        assert!(
+            reject_yaml_aliases("key: 'a''b\nnext: *x\n").is_ok(),
+            "unclosed scalar must keep swallowing"
+        );
+        // `'x''y''z'` : one escape pair, then the final quote closes; the
+        // alias behind the close is visible
+        assert!(
+            reject_yaml_aliases("key: 'x''y''z' *a\n").is_err(),
+            "alias after a doubled quote inside a scalar"
+        );
+        // `'x' 'y'` : two independent scalars; the alias after the second
+        // close is visible
+        assert!(
+            reject_yaml_aliases("key: 'x' 'y' *a\n").is_err(),
+            "alias after a closed scalar"
+        );
+    }
+
+    /// Two indentation digits are not a valid block-scalar header (the
+    /// indicator is one digit); the alias-bearing line after it must not
+    /// be swallowed as block content.
+    #[test]
+    fn two_digit_block_scalar_indent_is_not_a_header() {
+        let payload = "s: |24\n *a\n";
+        assert!(
+            reject_yaml_aliases(payload).is_err(),
+            "must reject: {payload:?}"
+        );
+    }
+
+    /// Two chomping indicators are not a valid block-scalar header either.
+    #[test]
+    fn double_chomp_indicator_is_not_a_header() {
+        let payload = "s: |+-\n *a\n";
+        assert!(
+            reject_yaml_aliases(payload).is_err(),
+            "must reject: {payload:?}"
+        );
+    }
+
+    /// A float port with a zero fraction (`443.0`) is accepted through the
+    /// norway backend like through the JSON one.
+    #[test]
+    fn clash_float_port_with_zero_fraction_is_accepted() {
+        let result = parse_payload_ok(
+            "proxies:\n  - {name: n, type: trojan, server: h, port: 443.0, password: p}\n",
+        );
+        assert_eq!(result.entries.len(), 1, "443.0 must parse");
+        assert_eq!(result.entries[0].port, 443);
+        assert_eq!(result.invalid, 0);
+    }
+
+    /// A fractional or out-of-range float port is rejected: the fraction
+    /// must be zero and the value must fit u16.
+    #[test]
+    fn fractional_port_is_rejected() {
+        for port in ["443.5", "70000.0", "-1.0"] {
+            let yaml = format!(
+                "proxies:\n  - {{name: n, type: trojan, server: h, port: {port}, password: p}}\n"
+            );
+            let result = parse_payload_ok(&yaml);
+            assert_eq!(result.entries.len(), 0, "port {port} must not parse");
+            assert_eq!(result.invalid, 1, "port {port} must be invalid");
+        }
+    }
+
+    /// The port error echoes the offending number in both backends; a junk
+    /// port must not be reported as empty text or as a constant.
+    #[test]
+    fn port_error_message_echoes_the_number() {
+        let yaml_num: serde_norway::Value = serde_norway::from_str("70000").unwrap();
+        let serde_norway::Value::Number(n) = yaml_num else {
+            panic!("expected a number")
+        };
+        let err = port_from_number(&n, "clash").unwrap_err();
+        assert!(err.contains("70000"), "{err}");
+
+        let json_num: serde_json::Value = serde_json::from_str("65536").unwrap();
+        let serde_json::Value::Number(n) = json_num else {
+            panic!("expected a number")
+        };
+        let err = port_from_number(&n, "vmess").unwrap_err();
+        assert!(err.contains("65536"), "{err}");
+    }
+
+    /// The parameter caps are inclusive at the limit: exactly
+    /// MAX_QUERY_PARAMS parameters of exactly MAX_PARAM_BYTES are accepted,
+    /// one more is rejected.
+    #[test]
+    fn param_caps_allow_the_exact_limit() {
+        let ok_params: Vec<Param> = (0..uri::MAX_QUERY_PARAMS)
+            .map(|i| Param {
+                key: format!("k{i}"),
+                value: "v".repeat(uri::MAX_PARAM_BYTES),
+                known: true,
+                bare: false,
+            })
+            .collect();
+        assert!(validate_params("t", &ok_params).is_ok());
+        let mut over_count = ok_params.clone();
+        over_count.push(Param {
+            key: "extra".into(),
+            value: "v".into(),
+            known: true,
+            bare: false,
+        });
+        assert!(validate_params("t", &over_count).is_err());
+        let long_value = vec![Param {
+            key: "k".into(),
+            value: "v".repeat(uri::MAX_PARAM_BYTES + 1),
+            known: true,
+            bare: false,
+        }];
+        assert!(validate_params("t", &long_value).is_err());
+        let long_key = vec![Param {
+            key: "k".repeat(uri::MAX_PARAM_BYTES + 1),
+            value: "v".into(),
+            known: true,
+            bare: false,
+        }];
+        assert!(validate_params("t", &long_key).is_err());
+    }
+
+    /// Numeric and boolean scalars keep their text form: the clash block
+    /// translation must see `5` and `true`, not a silently dropped block.
+    #[test]
+    fn numeric_and_boolean_scalars_keep_their_text() {
+        let map: serde_norway::Mapping = serde_norway::from_str("a: 5\nb: true\n").unwrap();
+        assert_eq!(
+            block_string(&map, "a").as_deref(),
+            Some("5"),
+            "numeric scalar must keep its text form"
+        );
+        assert_eq!(
+            block_string(&map, "b").as_deref(),
+            Some("true"),
+            "boolean scalar must keep its text form"
+        );
+    }
+
+    /// The unrecognized-sample buffer holds at most UNRECOGNIZED_SAMPLES
+    /// lines, never one more.
+    #[test]
+    fn unrecognized_samples_are_capped() {
+        let payload = (0..UNRECOGNIZED_SAMPLES + 52)
+            .map(|i| format!("junk{i} without a scheme\n"))
+            .collect::<String>();
+        let result = parse_subscription(&payload, Encoding::Plain, None).unwrap();
+        assert_eq!(result.unrecognized, UNRECOGNIZED_SAMPLES + 52);
+        assert_eq!(result.unrecognized_samples.len(), UNRECOGNIZED_SAMPLES);
+    }
+
+    /// A line of exactly MAX_LINE_BYTES is within the cap and parses; only
+    /// a strictly longer line is skipped.
+    #[test]
+    fn line_at_the_size_cap_is_not_rejected() {
+        let mut line = format!("vless://u@h:{}#n", 443);
+        let pad = uri::MAX_LINE_BYTES - line.len();
+        line.push_str(&"a".repeat(pad));
+        assert_eq!(line.len(), uri::MAX_LINE_BYTES);
+        assert!(matches!(parse_line(&line), LineOutcome::Parsed(_)));
+        let over = format!("{line}x");
+        assert!(matches!(parse_line(&over), LineOutcome::Unrecognized));
+    }
+
+    /// The aggregate `skipped` counts every class: a payload carrying both
+    /// unsupported types and invalid items must report the sum, not a
+    /// difference.
+    #[test]
+    fn skipped_counts_every_class() {
+        let yaml = "proxies:\n  - {name: a, type: bogus, server: h, port: 443}\n  - {name: b, type: trojan, server: h, port: 0, password: p}\n";
+        let result =
+            parse_subscription(yaml, Encoding::Plain, Some(InputFormat::ClashYaml)).unwrap();
+        assert_eq!(result.skipped, 2, "unsupported + invalid must sum");
+    }
+
+    /// The output sanitizer fires when ANY single field carries a line
+    /// break: host-only, credential-only, raw-path-only and param-key-only
+    /// cases all must come out single-line.
+    #[test]
+    fn sanitize_fixes_line_breaks_in_every_field() {
+        let base = || ProxyEntry {
+            scheme: Scheme::Trojan,
+            name: "n".into(),
+            host: "h.example.com".into(),
+            port: 443,
+            credential: "pw".into(),
+            params: vec![],
+            raw_path: String::new(),
+            raw_line: String::new(),
+            canonical: None,
+        };
+        let cases: Vec<(&str, ProxyEntry)> = vec![
+            (
+                "host",
+                ProxyEntry {
+                    host: "h.example.com\ninj".into(),
+                    ..base()
+                },
+            ),
+            (
+                "credential",
+                ProxyEntry {
+                    credential: "pw\ninj".into(),
+                    ..base()
+                },
+            ),
+            (
+                "raw_path",
+                ProxyEntry {
+                    raw_path: "/p\ninj".into(),
+                    ..base()
+                },
+            ),
+            (
+                "param key",
+                ProxyEntry {
+                    params: vec![crate::models::Param {
+                        key: "k\ninj".into(),
+                        value: "v".into(),
+                        known: true,
+                        bare: false,
+                    }],
+                    ..base()
+                },
+            ),
+        ];
+        for (field, entry) in cases {
+            let line = serialize(&entry);
+            assert_eq!(line.lines().count(), 1, "{field}: {line:?}");
+            assert!(
+                !line.contains('\n') && !line.contains('\r'),
+                "{field}: {line}"
+            );
+        }
+    }
+
+    /// A parameter key of exactly MAX_PARAM_BYTES is within the cap: the
+    /// byte cap is inclusive, the same way the count cap is.
+    #[test]
+    fn param_key_at_the_cap_is_accepted() {
+        let params = vec![Param {
+            key: "k".repeat(uri::MAX_PARAM_BYTES),
+            value: "v".into(),
+            known: true,
+            bare: false,
+        }];
+        assert!(
+            validate_params("t", &params).is_ok(),
+            "a key of exactly the cap must be accepted"
+        );
+    }
+
+    /// The items the entry cap drops are part of the aggregate skip count:
+    /// a payload past the cap reports them, not zero.
+    #[test]
+    fn dropped_items_are_counted_in_skipped() {
+        let items: String = (0..MAX_ENTRIES + 5)
+            .map(|i| {
+                format!(
+                    "  - {{name: n{i}, type: trojan, server: h{i}.example.com, port: 443, password: p}}\n"
+                )
+            })
+            .collect();
+        let yaml = format!("proxies:\n{items}");
+        let result =
+            parse_subscription(&yaml, Encoding::Plain, Some(InputFormat::ClashYaml)).unwrap();
+        assert_eq!(result.entries.len(), MAX_ENTRIES);
+        assert_eq!(result.skipped, 5, "the dropped items must be counted");
+    }
+
+    /// A parameter value carrying a line break is replaced by a space
+    /// before it is emitted, so the query carries the space encoded
+    /// (`%20`) and never the raw break (`%0A`).
+    #[test]
+    fn dirty_param_value_becomes_a_space() {
+        let entry = ProxyEntry {
+            scheme: Scheme::Trojan,
+            name: "n".into(),
+            host: "h.example.com".into(),
+            port: 443,
+            credential: "pw".into(),
+            params: vec![Param {
+                key: "k".into(),
+                value: "v\ninj".into(),
+                known: true,
+                bare: false,
+            }],
+            raw_path: String::new(),
+            raw_line: String::new(),
+            canonical: None,
+        };
+        let line = serialize(&entry);
+        assert!(
+            line.contains("%20"),
+            "the break must become a space: {line}"
+        );
+        assert!(!line.contains("%0A"), "the break must not survive: {line}");
+    }
+
+    /// The per-payload skip warning fires exactly when the payload
+    /// produced no entry: a clean payload stays silent, a payload with a
+    /// skipped item warns.
+    #[test]
+    fn skip_warning_is_logged_only_when_items_were_skipped() {
+        let clean = "proxies:\n  - {name: a, type: trojan, server: h, port: 443, password: p}\n";
+        let (make_writer, captured) = crate::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+        crate::logging::capture::with_default(subscriber, || {
+            parse_subscription(clean, Encoding::Plain, Some(InputFormat::ClashYaml)).unwrap();
+        });
+        let log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            !log.contains("items produced no entry"),
+            "a clean payload must stay silent: {log}"
+        );
+
+        let skipped = "proxies:\n  - {name: a, type: bogus, server: h, port: 443}\n";
+        let (make_writer, captured) = crate::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+        crate::logging::capture::with_default(subscriber, || {
+            parse_subscription(skipped, Encoding::Plain, Some(InputFormat::ClashYaml)).unwrap();
+        });
+        let log = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("items produced no entry"),
+            "a skipped item must be reported: {log}"
+        );
+    }
+
+    /// A doubled quote that opens a continuation line inside an open
+    /// single-quoted scalar is an escape pair there too: the scanner steps
+    /// forward over the pair, never back over the line start.
+    #[test]
+    fn doubled_quote_at_the_start_of_a_line_does_not_underflow() {
+        assert!(
+            reject_yaml_aliases("key: 'x\n''y\n").is_ok(),
+            "the escape pair inside an open scalar stays literal text"
+        );
+    }
+
+    /// Helper: parse a clash payload that must parse at the document level.
+    fn parse_payload_ok(yaml: &str) -> crate::parsers::clash::ClashParseResult {
+        crate::parsers::clash::parse_payload(yaml).unwrap()
+    }
 }

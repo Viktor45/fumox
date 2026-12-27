@@ -256,7 +256,87 @@ fn cstr<'a>(value: *const c_char) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
+
     use super::*;
+
+    #[test]
+    fn cstr_reads_pointers_and_treats_null_as_absent() {
+        assert_eq!(cstr(std::ptr::null()), None);
+        let proxies = CString::new("proxies").unwrap();
+        assert_eq!(cstr(proxies.as_ptr()), Some("proxies"));
+    }
+
+    #[test]
+    fn authorizer_decides_from_the_c_string_arguments() {
+        let temp = CString::new("temp").unwrap();
+        let proxies = CString::new("proxies").unwrap();
+        let status = CString::new("status").unwrap();
+        let host = CString::new("host").unwrap();
+        let null: *const c_char = std::ptr::null();
+        // SAFETY: the callback only reads the NUL-terminated strings handed
+        // to it; the pointers stay valid for the duration of the call
+        unsafe {
+            // The temporary database is scratch space, not the shared store
+            assert_eq!(
+                authorizer(
+                    std::ptr::null_mut(),
+                    ffi::SQLITE_INSERT,
+                    proxies.as_ptr(),
+                    host.as_ptr(),
+                    temp.as_ptr(),
+                    null
+                ),
+                ffi::SQLITE_OK
+            );
+            // The health column belongs to the probe; the content column does not
+            assert_eq!(
+                authorizer(
+                    std::ptr::null_mut(),
+                    ffi::SQLITE_UPDATE,
+                    proxies.as_ptr(),
+                    status.as_ptr(),
+                    null,
+                    null
+                ),
+                ffi::SQLITE_OK
+            );
+            assert_eq!(
+                authorizer(
+                    std::ptr::null_mut(),
+                    ffi::SQLITE_UPDATE,
+                    proxies.as_ptr(),
+                    host.as_ptr(),
+                    null,
+                    null
+                ),
+                ffi::SQLITE_DENY
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn install_restricts_every_statement_on_the_connection() {
+        use sqlx::Connection;
+
+        let mut connection = SqliteConnection::connect("sqlite::memory:")
+            .await
+            .expect("opening an in-memory connection");
+        install(&mut connection)
+            .await
+            .expect("installing the authorizer on a fresh connection");
+
+        // A pragma that reconfigures the shared file must be refused by the
+        // installed authorizer rather than silently allowed
+        let error = sqlx::query("PRAGMA user_version = 7")
+            .execute(&mut connection)
+            .await
+            .expect_err("a pragma write must be refused once the guard is installed");
+        assert!(
+            error.to_string().contains("not authorized"),
+            "the refusal must come from the authorizer, got: {error}"
+        );
+    }
 
     #[test]
     fn content_tables_are_not_writable() {

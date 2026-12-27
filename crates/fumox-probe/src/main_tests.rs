@@ -235,6 +235,74 @@ async fn t2_engine_failure_at_reload_fails_the_batch() {
     );
 }
 
+/// Engine-failure branch 0: the engine config of the batch cannot even be
+/// written, so the engine never sees the batch. The rows are journaled
+/// unverified with the reason and the lane backs off — the same treatment
+/// a refused reload gets, and never a charge against the proxies.
+#[tokio::test]
+async fn an_unwritable_engine_config_fails_the_batch() {
+    let (_pool_dir, pool) = temp_pool().await;
+    let id = seed_proxy(&pool, "vless", "127.0.0.1", 443, "ready").await;
+
+    let (dir, mut config) = test_config_with_dir(3, "127.0.0.1:1");
+    // The config path's parent is a regular file: its directory cannot be
+    // created, so the write fails
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, "x").unwrap();
+    config.meow.config_path = blocker.join("probe-test.yaml");
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let rows = vec![row_from_entry(
+        id,
+        entry(Scheme::Vless, "uuid-1", &[("security", "tls")]),
+    )];
+    let outcome = run_tunnel_reload(
+        ctx.clone(),
+        rows,
+        &std::collections::HashMap::new(),
+        test_cycle(&ctx.config),
+        t2_lane(),
+    )
+    .await
+    .expect("a batch the engine never sees fails, it does not error");
+
+    assert_eq!(outcome.checked, 0);
+    assert_eq!(outcome.aborted, 1);
+    assert_eq!(outcome.engine_faults, 1);
+    assert!(outcome.claimed.is_empty());
+
+    let (kind, error): (String, String) = sqlx::query_as(
+        "SELECT probe_kind, COALESCE(error, '') FROM probe_results
+             WHERE proxy_id = ? AND ok = 0 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        kind, "t2_unverified",
+        "an engine fault is not a proxy verdict"
+    );
+    assert!(
+        error.contains("meow-rs config could not be prepared"),
+        "{error}"
+    );
+    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(row.fail_count, 0, "the engine fault must not be charged");
+    assert!(
+        row.last_t2_failed_at.is_some(),
+        "the outstanding T2 verdict must be stamped"
+    );
+    assert!(
+        now_ts() < ctx.meow_retry_at.load(Ordering::Relaxed),
+        "the lane must back off"
+    );
+}
+
 /// A meow-rs outage must not charge the proxies it skipped: with the
 /// shipped `fail_limit = 2` two outage cycles used to quarantine a proxy
 /// that had never failed a single check, dropping it out of both T2
@@ -2581,6 +2649,35 @@ async fn the_hosts_of_a_cycle_are_resolved_once() {
     );
 }
 
+/// A vetting task that panics leaves a hole where its verdict should be:
+/// the row is refused (and stays on the ordinary fail ladder) instead of
+/// waiting for a verdict that will never arrive.
+#[tokio::test]
+async fn a_panicked_vetting_task_refuses_its_rows() {
+    async fn panicking_vet() -> (usize, VetVerdict) {
+        panic!("the resolver blew up")
+    }
+
+    let unique = vec!["127.0.0.1".to_string()];
+    let cache = CycleVet::default();
+    let mut verdicts: Vec<Option<std::sync::Arc<VetVerdict>>> = vec![None];
+    let mut tasks: tokio::task::JoinSet<(usize, VetVerdict)> = tokio::task::JoinSet::new();
+    tasks.spawn(panicking_vet());
+
+    join_vet_tasks(tasks, &unique, &cache, &mut verdicts).await;
+
+    assert!(
+        verdicts[0].is_none(),
+        "a panicked task must not fill a verdict"
+    );
+    assert!(
+        cache.get("127.0.0.1").is_none(),
+        "nor cache one for the rest of the cycle"
+    );
+    let reason = verdict_of(verdicts[0].as_deref()).expect_err("the hole must refuse the row");
+    assert!(reason.contains("vetting task panicked"), "{reason}");
+}
+
 /// Capture the log lines the events of one closure produce (the same
 /// `MakeWriter` trick the core's logging tests use).
 fn capture_log(event: impl FnOnce()) -> String {
@@ -3205,5 +3302,784 @@ async fn an_aborted_cycle_still_charges_the_tunnel_failures() {
         count_probe_results(&pool, id, Some("t2"), Some(false)).await,
         1,
         "the failed check is journaled exactly once"
+    );
+}
+
+/// A minimal probe configuration for the entry-point tests: its own
+/// database, an absolute meow-rs config path (the daemon refuses a relative
+/// one at startup) and a loopback controller nothing listens on.
+fn write_entry_point_config(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("probe.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[database]\npath = \"{}\"\n\
+             [log]\nprobe = \"warn\"\n\
+             [meow]\napi_addr = \"127.0.0.1:1\"\nconfig_path = \"{}\"\n\
+             [probe]\ncycle_interval_secs = 60\nheartbeat_interval_secs = 30\n",
+            dir.join("probe.db").display(),
+            dir.join("meow.yaml").display(),
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// The command line of the entry-point tests: an explicit config, with or
+/// without `--print-config`.
+fn entry_point_cli(config: std::path::PathBuf, print_config: bool) -> Cli {
+    Cli {
+        config: Some(config),
+        print_config,
+    }
+}
+
+fn send_sigint() {
+    let status = std::process::Command::new("kill")
+        .arg("-INT")
+        .arg(std::process::id().to_string())
+        .status()
+        .expect("kill must run");
+    assert!(status.success(), "kill -INT must reach this process");
+}
+
+/// `--print-config` is the whole run: the resolved document is printed and
+/// neither a database nor a cycle is opened.
+#[tokio::test]
+async fn the_config_print_is_the_whole_run() {
+    let dir = fumox_core::tempdir_lite::TempDir::new("probe-print");
+    let config = write_entry_point_config(dir.path());
+
+    assert!(run(entry_point_cli(config, true)).await.is_ok());
+
+    assert!(
+        !dir.path().join("probe.db").exists(),
+        "printing the config must not open the database"
+    );
+}
+
+/// An explicitly named config that does not exist is a startup error, not
+/// a fallback to the built-in defaults.
+#[tokio::test]
+async fn a_missing_config_file_fails_the_run() {
+    let dir = fumox_core::tempdir_lite::TempDir::new("probe-missing");
+    let error = run(entry_point_cli(dir.path().join("absent.toml"), false))
+        .await
+        .expect_err("a missing --config must fail");
+    assert!(error.to_string().contains("not found"), "{error}");
+}
+
+/// The daemon end to end: it opens its own database, beats into `meta`,
+/// runs its cycles and comes down cleanly on SIGINT. The only test that
+/// installs the process-global tracing subscriber.
+#[tokio::test]
+async fn the_daemon_beats_and_stops_on_sigint() {
+    let dir = fumox_core::tempdir_lite::TempDir::new("probe-main");
+    let config = write_entry_point_config(dir.path());
+    let database = fumox_core::config::DatabaseConfig {
+        path: dir.path().join("probe.db"),
+        ..Default::default()
+    };
+
+    // `run` is driven here instead of spawned: its cycle future holds a
+    // thread-local RNG across an await, so it is not `Send` — the daemon
+    // itself runs on `block_on`, which never asks for it
+    let daemon = run(entry_point_cli(config, false));
+    tokio::pin!(daemon);
+
+    // The heartbeat is the daemon's own "I am alive" stamp: once it lands
+    // in `meta` the signal handlers are installed and the cycles run
+    let (pool, beat) = tokio::time::timeout(Duration::from_secs(30), async {
+        let pool = loop {
+            tokio::select! {
+                outcome = &mut daemon => panic!("the daemon stopped before its first beat: {outcome:?}"),
+                opened = fumox_core::db::connect_pool(&database) => {
+                    if let Ok(pool) = opened {
+                        break pool;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        loop {
+            tokio::select! {
+                outcome = &mut daemon => panic!("the daemon stopped before its first beat: {outcome:?}"),
+                beat = meta_get(&pool, probe_repo::meta::HEARTBEAT_KEY) => {
+                    if let Ok(Some(beat)) = beat {
+                        break (pool, beat);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the daemon must beat within 30 s");
+
+    let beat: probe_repo::meta::Heartbeat = serde_json::from_str(&beat).unwrap();
+    assert_eq!(beat.interval_secs, Some(30), "the configured beat period");
+    assert_eq!(beat.cycle_interval_secs, Some(60));
+    assert_eq!(beat.pid, std::process::id());
+    assert_eq!(beat.version, env!("CARGO_PKG_VERSION"));
+
+    send_sigint();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), &mut daemon)
+        .await
+        .expect("SIGINT must take the daemon down");
+    assert!(outcome.is_ok(), "a clean shutdown returns Ok");
+    pool.close().await;
+}
+
+/// A lane that hangs must not hold the scheduler: the cycle is cut at its
+/// period and the abort is reported. (The lanes stop at 75% of the period
+/// on their own; this is the backstop for a check that hangs anyway.)
+#[test]
+fn a_cycle_that_overruns_its_period_is_aborted_and_reported() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let logged = capture_log(|| {
+        runtime.block_on(async {
+            let (_dir, pool) = temp_pool().await;
+
+            // A listener that accepts and never answers: the TLS handshake
+            // of the row below hangs until its own timeout, far past the
+            // period the cycle is given
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                // The sockets are held open and never written to
+                let mut held = Vec::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    held.push(socket);
+                }
+            });
+            seed_proxy(&pool, "trojan", "127.0.0.1", port, "alive").await;
+
+            let (_dir, mut config) = test_config_with_dir(3, "127.0.0.1:1");
+            config.probe.tls_timeout_secs = 30;
+            let ctx = Arc::new(Context::new(config, pool).await.expect("test context"));
+
+            run_cycle_within(ctx, Duration::from_millis(200)).await;
+        });
+    });
+    assert!(
+        logged.contains("probe cycle exceeded its period and was aborted"),
+        "{logged}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the period must cut the hung cycle short, waited {:?}",
+        started.elapsed()
+    );
+}
+
+/// The backstop only cuts a cycle that runs over its period: a cycle that
+/// finishes inside it runs to its end, and its checks are journaled.
+#[tokio::test]
+async fn a_cycle_that_finishes_inside_its_period_is_not_cut() {
+    let (_dir, pool) = temp_pool().await;
+    // One dead row: the cycle has exactly one check to journal
+    let dead_port = closed_loopback_port().await;
+    let id = seed_proxy(&pool, "vless", "127.0.0.1", dead_port, "unknown").await;
+
+    let (_dir, config) = test_config_with_dir(2, "127.0.0.1:1");
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    run_cycle_within(ctx, Duration::from_secs(30)).await;
+
+    assert_eq!(
+        count_probe_results(&pool, id, None, Some(false)).await,
+        1,
+        "the cycle ran to its end and journaled its check"
+    );
+}
+
+/// One beat stamps the periods the daemon really runs on: the beat period
+/// is clamped to five seconds, the cycle period to one, and the admin
+/// panel thresholds staleness against exactly these numbers.
+#[tokio::test]
+async fn one_beat_stamps_the_effective_periods() {
+    let (_dir, pool) = temp_pool().await;
+    let (_dir, mut config) = test_config_with_dir(3, "127.0.0.1:1");
+    config.probe.heartbeat_interval_secs = 1;
+    config.probe.cycle_interval_secs = 90;
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    stamp_heartbeat(&ctx).await;
+
+    let beat: probe_repo::meta::Heartbeat = serde_json::from_str(
+        &meta_get(&pool, probe_repo::meta::HEARTBEAT_KEY)
+            .await
+            .unwrap()
+            .expect("the beat must be stamped"),
+    )
+    .unwrap();
+    assert_eq!(
+        beat.interval_secs,
+        Some(5),
+        "a beat period below five seconds is clamped"
+    );
+    assert_eq!(beat.cycle_interval_secs, Some(90));
+    assert_eq!(beat.pid, std::process::id());
+}
+
+/// A beat that cannot be written is reported: a silent failure would leave
+/// the panel reading a stale stamp as "the probe died".
+#[test]
+fn a_beat_that_cannot_be_written_is_reported() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let logged = capture_log(|| {
+        runtime.block_on(async {
+            let (_dir, pool) = temp_pool().await;
+            let (_dir, config) = test_config_with_dir(3, "127.0.0.1:1");
+            let ctx = Arc::new(
+                Context::new(config, pool.clone())
+                    .await
+                    .expect("test context"),
+            );
+            pool.close().await;
+            stamp_heartbeat(&ctx).await;
+        });
+    });
+    assert!(
+        logged.contains("failed to write probe heartbeat"),
+        "{logged}"
+    );
+}
+
+/// The kernel's memory sample is what the admin panel shows: the stamp
+/// carries both readings and the moment they were taken.
+#[tokio::test]
+async fn the_kernel_memory_sample_is_stamped_for_the_admin_panel() {
+    let (_dir, pool) = temp_pool().await;
+    let (_dir, config) = test_config_with_dir(3, "127.0.0.1:1");
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let before = now_ts();
+    stamp_meow_memory_payload(
+        &ctx,
+        &meow::MeowMemory {
+            rss_bytes: 4_096,
+            os_limit_bytes: 1 << 30,
+        },
+    )
+    .await;
+
+    let stamped: probe_repo::meta::MeowMemory = serde_json::from_str(
+        &meta_get(&pool, probe_repo::meta::MEOW_MEMORY_KEY)
+            .await
+            .unwrap()
+            .expect("the sample must be stamped"),
+    )
+    .unwrap();
+    assert_eq!(stamped.rss_bytes, 4_096);
+    assert_eq!(stamped.os_limit_bytes, 1 << 30);
+    assert!(
+        stamped.ts >= before,
+        "the stamp carries the reading's moment"
+    );
+}
+
+/// A memory stamp that cannot be written is reported and changes nothing
+/// else: the sample is observational, it never touches a proxy.
+#[test]
+fn a_memory_stamp_that_cannot_be_written_is_reported() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let logged = capture_log(|| {
+        runtime.block_on(async {
+            let (_dir, pool) = temp_pool().await;
+            let (_dir, config) = test_config_with_dir(3, "127.0.0.1:1");
+            let ctx = Arc::new(
+                Context::new(config, pool.clone())
+                    .await
+                    .expect("test context"),
+            );
+            pool.close().await;
+            stamp_meow_memory_payload(
+                &ctx,
+                &meow::MeowMemory {
+                    rss_bytes: 1,
+                    os_limit_bytes: 2,
+                },
+            )
+            .await;
+        });
+    });
+    assert!(logged.contains("failed to stamp meow_memory"), "{logged}");
+}
+
+/// A quarantined row the engine config cannot carry is a failed recheck:
+/// journaled as `t2` with the defect that voids the config, the ladder
+/// advances, and the row is removed after the last configured step. (The
+/// unexpressible-scheme counterpart lives in
+/// `an_unverifiable_quarantine_row_walks_the_ladder_to_removal`.)
+#[tokio::test]
+async fn a_quarantine_record_the_engine_config_cannot_carry_walks_the_ladder() {
+    let (_dir, pool) = temp_pool().await;
+
+    // No credential: meow-rs refuses a config whose vless proxy lacks its
+    // uuid, and one such record voids the whole batch at `PUT /configs`
+    let id = seed_proxy_credential(&pool, "vless", "127.0.0.1", 443, "quarantine", "").await;
+    sqlx::query(
+        "UPDATE proxies SET quarantined_at = 100, ladder_at = 200, ladder_step = 0 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (_dir, config) = test_config_with_dir(3, "127.0.0.1:1");
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    for (due_at, expected_step) in [(200, 1), (300, 2), (400, 3)] {
+        sqlx::query("UPDATE proxies SET ladder_at = ? WHERE id = ?")
+            .bind(due_at)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cycle(ctx.clone()).await.unwrap();
+        let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(row.status, "quarantine");
+        assert_eq!(row.ladder_step, expected_step);
+        assert!(row.ladder_at.is_some());
+    }
+
+    sqlx::query("UPDATE proxies SET ladder_at = 500 WHERE id = ?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_cycle(ctx).await.unwrap();
+    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(row.status, "removed");
+    assert!(row.removed_at.is_some());
+
+    assert_eq!(
+        count_probe_results(&pool, id, Some("t2"), Some(false)).await,
+        4,
+        "every rejected recheck is journaled"
+    );
+    let error = last_probe_error(&pool, id, Some("t2")).await;
+    assert!(error.contains("missing uuid"), "{error}");
+}
+
+/// The rejection path is best effort: a database that refuses the write is
+/// reported and the daemon keeps running.
+#[test]
+fn a_rejected_record_survives_a_database_that_refuses_it() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let logged = capture_log(|| {
+        runtime.block_on(async {
+            let (_dir, pool) = temp_pool().await;
+            let (_dir, config) = test_config_with_dir(3, "127.0.0.1:1");
+            let ctx = Arc::new(
+                Context::new(config, pool.clone())
+                    .await
+                    .expect("test context"),
+            );
+            pool.close().await;
+            reject_quarantine_record(&ctx, 7, 0, "the database is gone").await;
+        });
+    });
+    assert!(
+        logged.contains("failed to advance quarantine ladder"),
+        "{logged}"
+    );
+}
+
+/// The regular T2 lane, the only one that measures.
+fn t2_lane() -> TunnelLane {
+    TunnelLane::T2 {
+        fail_limit: 3,
+        min_secs: 900,
+        spread_secs: 0,
+    }
+}
+
+/// A mock meow-rs whose `GET /listeners` reports the given measurement
+/// lanes; returns the `meow.api_addr` string and the call counter.
+async fn mock_listeners(ports: &[u16]) -> (String, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = calls.clone();
+    let body: Vec<serde_json::Value> = ports
+        .iter()
+        .enumerate()
+        .map(|(index, port)| {
+            serde_json::json!({
+                "name": format!("{}{index}", clash::MEASURE_LISTENER_PREFIX),
+                "port": port,
+            })
+        })
+        .collect();
+    let addr = spawn_mock(Router::new().route(
+        "/listeners",
+        get(move || {
+            let calls = handler_calls.clone();
+            let body = body.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Json(body)
+            }
+        }),
+    ))
+    .await;
+    (addr, calls)
+}
+
+/// Only the regular T2 lane measures, and only the rows whose last
+/// measurement is at least `[network].speed_interval_secs` old: a row that
+/// is not due must not get a lane in the generated config.
+#[test]
+fn only_the_stale_rows_of_the_t2_lane_are_due_for_a_measurement() {
+    let now = now_ts();
+    let interval = 600i64;
+    let network = fumox_core::config::NetworkConfig {
+        speed_enabled: true,
+        speed_interval_secs: interval as u64,
+        ..Default::default()
+    };
+    let row = |id: i64, speed_at: Option<i64>| proxies::ProxyRow {
+        speed_at,
+        ..row_from_entry(id, entry(Scheme::Vless, "uuid-1", &[]))
+    };
+    let batch = vec![
+        row(1, None),
+        row(2, Some(now - interval)),
+        row(3, Some(now - interval + 1)),
+        row(4, Some(now)),
+    ];
+
+    let due = due_for_speed(&network, &batch, t2_lane(), now);
+    assert_eq!(
+        due,
+        [1, 2]
+            .into_iter()
+            .collect::<std::collections::HashSet<i64>>(),
+        "the never-measured row and the one exactly at the interval are due"
+    );
+    assert!(
+        due_for_speed(&network, &batch, TunnelLane::Revival, now).is_empty(),
+        "a quarantine revival gets a row back into rotation, it does not measure it"
+    );
+    let measurements_off = fumox_core::config::NetworkConfig {
+        speed_enabled: false,
+        ..network
+    };
+    assert!(
+        due_for_speed(&measurements_off, &batch, t2_lane(), now).is_empty(),
+        "measurements off: nothing is due, whatever the staleness"
+    );
+}
+
+/// The plan pairs the due rows with the engine's own listener ports: the
+/// kernel binds them with `port: 0` at startup, so they can only come from
+/// `GET /listeners`.
+#[tokio::test]
+async fn the_speed_plan_pairs_the_due_rows_with_the_engine_lanes() {
+    let (_pool_dir, pool) = temp_pool().await;
+    let (meow_addr, calls) = mock_listeners(&[5000, 5001]).await;
+    let (_dir, mut config) = test_config_with_dir(3, &meow_addr);
+    config.network.speed_enabled = true;
+    config.network.speed_concurrency = 2;
+    config.network.speed_interval_secs = 600;
+    let ctx = Arc::new(Context::new(config, pool).await.expect("test context"));
+
+    let batch = vec![row_from_entry(1, entry(Scheme::Vless, "uuid-1", &[]))];
+    let plan = speed_plan(&ctx, &batch, t2_lane()).await;
+
+    assert_eq!(
+        plan.due,
+        [1].into_iter().collect::<std::collections::HashSet<i64>>()
+    );
+    assert_eq!(plan.ports, vec![5000, 5001]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// A batch with nothing due stays delay-only and never asks the engine for
+/// its listeners.
+#[tokio::test]
+async fn a_batch_with_nothing_due_never_asks_the_engine() {
+    let (_pool_dir, pool) = temp_pool().await;
+    let (meow_addr, calls) = mock_listeners(&[5000, 5001]).await;
+    let (_dir, mut config) = test_config_with_dir(3, &meow_addr);
+    config.network.speed_enabled = true;
+    config.network.speed_concurrency = 2;
+    config.network.speed_interval_secs = 600;
+    let ctx = Arc::new(Context::new(config, pool).await.expect("test context"));
+
+    // Measured a moment ago: far inside the interval
+    let batch = vec![proxies::ProxyRow {
+        speed_at: Some(now_ts()),
+        ..row_from_entry(1, entry(Scheme::Vless, "uuid-1", &[]))
+    }];
+    let plan = speed_plan(&ctx, &batch, t2_lane()).await;
+
+    assert!(plan.due.is_empty());
+    assert!(plan.ports.is_empty());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the engine must not be asked for listeners it does not need"
+    );
+}
+
+/// A measurement is a metric, never a verdict: an engine that cannot be
+/// asked for its listeners, or that reports fewer of them than the config
+/// wants, degrades the batch to delay-only instead of failing it.
+#[tokio::test]
+async fn a_batch_without_usable_measurement_listeners_is_delay_only() {
+    let (_pool_dir, pool) = temp_pool().await;
+    let batch = vec![row_from_entry(1, entry(Scheme::Vless, "uuid-1", &[]))];
+
+    // One lane, but the config asks for two
+    let (meow_addr, _) = mock_listeners(&[5000]).await;
+    let (_dir, mut config) = test_config_with_dir(3, &meow_addr);
+    config.network.speed_enabled = true;
+    config.network.speed_concurrency = 2;
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+    let plan = speed_plan(&ctx, &batch, t2_lane()).await;
+    assert!(
+        plan.due.is_empty(),
+        "too few lanes: the batch is delay-only"
+    );
+    assert!(
+        plan.ports.is_empty(),
+        "too few lanes: the batch is delay-only"
+    );
+
+    // The engine refuses the request outright
+    let broken = spawn_mock(Router::new().route(
+        "/listeners",
+        get(|| async {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"message":"down"})),
+            )
+        }),
+    ))
+    .await;
+    let (_dir, mut config) = test_config_with_dir(3, &broken);
+    config.network.speed_enabled = true;
+    config.network.speed_concurrency = 2;
+    let ctx = Arc::new(Context::new(config, pool).await.expect("test context"));
+    let plan = speed_plan(&ctx, &batch, t2_lane()).await;
+    assert!(plan.due.is_empty(), "no answer: the batch is delay-only");
+    assert!(plan.ports.is_empty(), "no answer: the batch is delay-only");
+}
+
+/// A cycle-quota lane may take at most half the quota, so the second lane
+/// of the group still gets a share (mutant: `total / 2` -> `%`).
+#[test]
+fn the_first_lane_caps_at_half_the_quota() {
+    let quota = CycleQuota::new(10);
+    assert_eq!(quota.take_first(50), 5, "the first lane takes at most half");
+    assert_eq!(quota.remaining(), 5);
+    assert_eq!(quota.take(50), 5, "the second lane takes the rest");
+    assert_eq!(quota.remaining(), 0);
+    assert_eq!(quota.take(3), 0, "an exhausted quota gives nothing");
+}
+
+/// The T2 lanes stay paused while the gate is in the future (mutant:
+/// `now < retry_at` -> `==`/`<=`).
+#[tokio::test]
+async fn a_backoff_gate_in_the_future_skips_the_tunnel_lanes() {
+    let (_dir, pool) = temp_pool().await;
+    let config = test_config(3, "127.0.0.1:1", PathBuf::from("/tmp/probe-gate.yaml"));
+    let ctx = Arc::new(Context::new(config, pool).await.unwrap());
+    ctx.meow_backoff_secs.store(60, Ordering::Relaxed);
+    ctx.meow_retry_at
+        .store(fumox_core::models::now_ts() + 60, Ordering::Relaxed);
+    let cycle = test_cycle(&ctx.config);
+
+    let queued = probe_queued_checks(ctx.clone(), cycle.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        queued.checked, 0,
+        "the queue lane must not run during the gate"
+    );
+
+    let id = seed_proxy(&ctx.pool, "ss", "127.0.0.1", 12345, "quarantine").await;
+    sqlx::query("UPDATE proxies SET ladder_at = 1 WHERE id = ?")
+        .bind(id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let due = proxies::select_due_quarantine(&ctx.pool, fumox_core::models::now_ts(), 10)
+        .await
+        .unwrap();
+    assert!(!due.is_empty(), "the seeded row must be due");
+    let outcome = revive_quarantined_via_t2(ctx.clone(), due, cycle.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.checked, 0,
+        "the revival lane must not run during the gate"
+    );
+
+    let t2 = probe_t2_batch(ctx, &[], cycle).await.unwrap();
+    assert_eq!(
+        t2.checked, 0,
+        "the T2 batch must be skipped during the gate"
+    );
+    assert_eq!(
+        t2.aborted, 0,
+        "the T2 batch must be skipped during the gate"
+    );
+    assert_eq!(
+        t2.engine_faults, 0,
+        "the T2 batch must be skipped during the gate"
+    );
+}
+
+/// A recovery from a grown backoff is logged; an unchanged length is not
+/// (mutant: `previous > initial` -> `==`/`>=`/`<`).
+#[test]
+fn a_recovery_from_a_grown_backoff_is_logged() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let logged = capture_log(|| {
+        runtime.block_on(async {
+            let (_dir, pool) = temp_pool().await;
+            let config = test_config(3, "127.0.0.1:1", PathBuf::from("/tmp/probe-rec.yaml"));
+            let ctx = Context::new(config, pool).await.unwrap();
+            ctx.backoff_meow().await;
+            ctx.meow_recovered().await;
+        });
+    });
+    assert!(
+        logged.contains("meow-rs recovered"),
+        "a recovery past the initial backoff must be logged: {logged}"
+    );
+}
+
+/// A recovery while the length never grew logs nothing (the complement of
+/// the test above; mutant: `>` -> `<`).
+#[test]
+fn a_recovery_without_an_outage_is_quiet() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let logged = capture_log(|| {
+        runtime.block_on(async {
+            let (_dir, pool) = temp_pool().await;
+            let config = test_config(3, "127.0.0.1:1", PathBuf::from("/tmp/probe-quiet.yaml"));
+            let ctx = Context::new(config, pool).await.unwrap();
+            ctx.meow_recovered().await;
+        });
+    });
+    assert!(
+        !logged.contains("meow-rs recovered"),
+        "an unchanged length has nothing to recover from: {logged}"
+    );
+}
+
+/// A world-writable meow config directory is refused (mutant: `mode &
+/// 0o002 != 0` -> `|`/`^`/`==`).
+#[cfg(unix)]
+#[test]
+fn a_world_writable_config_dir_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fumox_core::tempdir_lite::TempDir::new("probe-worldwritable");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let error =
+        check_config_dir(dir.path()).expect_err("a world-writable directory must be refused");
+    assert!(
+        error.to_string().contains("world-writable"),
+        "the error must name the problem: {error}"
+    );
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    check_config_dir(dir.path()).expect("a private directory is accepted");
+}
+
+/// A directory carrying the sticky bit is allowed despite 0o002: `/tmp`
+/// keeps its users apart (mutant: `mode & 0o1000 == 0` -> `== 0` / `!=`).
+#[cfg(unix)]
+#[test]
+fn a_sticky_world_writable_dir_is_allowed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fumox_core::tempdir_lite::TempDir::new("probe-sticky");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+    check_config_dir(dir.path()).expect("the sticky bit is the exception, it must pass");
+}
+
+/// The cutoff of a retention window is `now - days`: a mutation of the
+/// subtraction would extend the retention into the future (mutant:
+/// `now.saturating_sub(span)` -> `+`).
+#[test]
+fn the_retention_cutoff_lies_in_the_past() {
+    let now = 1_000_000;
+    let cutoff = fumox_core::repo::retention::cutoff(now, 10);
+    assert_eq!(cutoff, now - 864_000, "the cutoff is now minus the window");
+    assert!(cutoff < now, "a cutoff in the future would purge nothing");
+}
+
+/// The engine's `/memory` answer is stamped into `meta` on a successful
+/// reload (mutant: `stamp_meow_memory` / `stamp_meow_memory_payload`
+/// bodies -> `()`).
+#[tokio::test]
+async fn the_meow_memory_answer_is_stamped_into_meta() {
+    let (_dir, pool) = temp_pool().await;
+    // Mirrors the real /memory feed: NDJSON, a zero placeholder first
+    let app = axum::Router::new().route(
+        "/memory",
+        axum::routing::get(|| async move {
+            let mut body = String::from("{\"inuse\":0,\"oslimit\":0}\n");
+            body.push_str("{\"inuse\":1234,\"oslimit\":5678}\n");
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                body,
+            )
+        }),
+    );
+    let addr = spawn_mock(app).await;
+    let config = test_config(3, &addr, PathBuf::from("/tmp/probe-memory.yaml"));
+    let ctx = Context::new(config, pool).await.unwrap();
+
+    stamp_meow_memory(&ctx).await;
+
+    let stamped = meta_get(&ctx.pool, probe_repo::meta::MEOW_MEMORY_KEY)
+        .await
+        .unwrap()
+        .expect("the memory stamp must land in meta");
+    assert!(
+        stamped.contains("1234"),
+        "the payload must carry the engine's rss_bytes: {stamped}"
     );
 }

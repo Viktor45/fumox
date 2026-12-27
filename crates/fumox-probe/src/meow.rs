@@ -118,25 +118,34 @@ fn vet_api_addr(addr: &str) -> Result<(String, u16, ControllerScope), String> {
     if host.is_empty() {
         return Err(format!("meow.api_addr {addr:?} has no host"));
     }
-    if let Some(ip) = fumox_core::ssrf::parse_ip_literal(host) {
-        if ip.is_loopback() {
-            return Ok((host.to_string(), port, ControllerScope::Loopback));
-        }
-        if fumox_core::ssrf::is_public(ip) {
-            return Err(format!(
-                "meow.api_addr {addr:?} is a public address: the controller carries the \
-                 bearer token and can rewrite the proxy kernel's configuration, so it must \
-                 stay on loopback or a private network"
-            ));
-        }
-        return Ok((host.to_string(), port, ControllerScope::Private));
+    let scope = controller_scope(addr, host)?;
+    Ok((host.to_string(), port, scope))
+}
+
+/// Where the controller host lives, as far as the configuration can say.
+///
+/// An IP literal is judged here and now. A name counts as network-reachable
+/// until [`MeowClient::verify_address`] resolves it — and `localhost`,
+/// which resolves to loopback on every host, does not.
+fn controller_scope(addr: &str, host: &str) -> Result<ControllerScope, String> {
+    let Some(ip) = fumox_core::ssrf::parse_ip_literal(host) else {
+        return Ok(if host.eq_ignore_ascii_case("localhost") {
+            ControllerScope::Loopback
+        } else {
+            ControllerScope::Private
+        });
+    };
+    if ip.is_loopback() {
+        return Ok(ControllerScope::Loopback);
     }
-    if host.eq_ignore_ascii_case("localhost") {
-        return Ok((host.to_string(), port, ControllerScope::Loopback));
+    if fumox_core::ssrf::is_public(ip) {
+        return Err(format!(
+            "meow.api_addr {addr:?} is a public address: the controller carries the \
+             bearer token and can rewrite the proxy kernel's configuration, so it must \
+             stay on loopback or a private network"
+        ));
     }
-    // A name: it is resolved and vetted at startup (see
-    // `verify_address`), and until then it counts as network-reachable
-    Ok((host.to_string(), port, ControllerScope::Private))
+    Ok(ControllerScope::Private)
 }
 
 /// The host and port as a URL authority: an IPv6 literal needs its
@@ -276,6 +285,106 @@ fn parse_listeners(body: &str) -> Result<Vec<MeowListener>, String> {
         });
     }
     Ok(listeners)
+}
+
+/// Read the next chunk of the `/memory` feed into `buf`.
+///
+/// The feed never ends, so every read is bounded by `deadline`: a stall
+/// has to look like a stall, not like a transport error.
+async fn read_memory_chunk(
+    response: &mut reqwest::Response,
+    deadline: Duration,
+    buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    let chunk = tokio::time::timeout(deadline, response.chunk())
+        .await
+        .map_err(|_| "meow-rs /memory feed stalled before a sample".to_string())?
+        .map_err(|e| format!("meow-rs /memory read failed: {e}"))?
+        .ok_or_else(|| "meow-rs /memory feed closed early".to_string())?;
+    buf.extend_from_slice(&chunk);
+    Ok(())
+}
+
+/// The sample one complete frame of the `/memory` feed carries, or `None`
+/// for the zero placeholder the feed opens with: that must never be
+/// reported as a reading. A frame that is not a JSON document with a
+/// numeric `inuse` is an error, never a zero reading.
+fn parse_memory_frame(line: &[u8]) -> Result<Option<MeowMemory>, String> {
+    let text = String::from_utf8_lossy(line);
+    let frame: serde_json::Value =
+        serde_json::from_str(text.trim()).map_err(|e| format!("bad /memory frame: {e}"))?;
+    let Some(inuse) = frame.get("inuse").and_then(|v| v.as_u64()) else {
+        return Err("meow-rs /memory frame has no inuse field".into());
+    };
+    if inuse == 0 {
+        // The zero placeholder, or a kernel that has not accounted
+        // anything yet
+        return Ok(None);
+    }
+    Ok(Some(MeowMemory {
+        rss_bytes: inuse,
+        os_limit_bytes: frame.get("oslimit").and_then(|v| v.as_u64()).unwrap_or(0),
+    }))
+}
+
+/// Take the complete frames out of `buf` and return the first one that
+/// carries a sample; `Ok(None)` when there is none yet. A frame split
+/// across two chunks stays in `buf` until its newline arrives.
+fn take_memory_sample(buf: &mut Vec<u8>) -> Result<Option<MeowMemory>, String> {
+    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+        let line: Vec<u8> = buf.drain(..=pos).collect();
+        if let Some(memory) = parse_memory_frame(&line)? {
+            return Ok(Some(memory));
+        }
+    }
+    Ok(None)
+}
+
+/// The message of an error document, or a placeholder when it carries
+/// none.
+fn error_message(body: &serde_json::Value) -> &str {
+    body.get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown error")
+}
+
+/// Who a non-success delay answer belongs to: a verdict about the proxy, a
+/// refusal (the engine has no such proxy), or a fault of the engine
+/// itself. The status stays in the text: 503, 504 and a tunnel 400 have to
+/// stay distinguishable in `probe_results.error`.
+fn delay_outcome(status: reqwest::StatusCode, message: &str) -> DelayOutcome {
+    let text = format!("{status}: {message}");
+    if is_tunnel_verdict(status.as_u16(), message) {
+        DelayOutcome::ProxyFailed(text)
+    } else if status.as_u16() == 404 {
+        DelayOutcome::Refused(text)
+    } else {
+        DelayOutcome::ServiceUnavailable(text)
+    }
+}
+
+/// Judge one delay answer from its status and body: the outcome says who
+/// the failure belongs to.
+fn judge_delay(status: reqwest::StatusCode, text: &str) -> DelayOutcome {
+    let message = text.trim();
+    match serde_json::from_str::<serde_json::Value>(message) {
+        Ok(body) if status.is_success() => {
+            let Some(delay) = body.get("delay").and_then(|v| v.as_u64()) else {
+                return DelayOutcome::ServiceUnavailable(
+                    "delay response has no delay field".into(),
+                );
+            };
+            DelayOutcome::Ok(delay)
+        }
+        Ok(body) => delay_outcome(status, error_message(&body)),
+        // A body that is not JSON still carries a verdict when the status
+        // is one (503/504, or a 400 naming a proxy fault): the raw text
+        // becomes the message and the proxy is charged
+        Err(_) if status.as_u16() == 404 || is_tunnel_verdict(status.as_u16(), message) => {
+            delay_outcome(status, message)
+        }
+        Err(_) => DelayOutcome::ServiceUnavailable(format!("bad delay payload: {text}")),
+    }
 }
 
 impl MeowClient {
@@ -486,43 +595,21 @@ impl MeowClient {
 
         let mut buf = Vec::new();
         let started = std::time::Instant::now();
-        loop {
-            // A wall-clock bound of the whole read: a feed that never
-            // leaves the zero placeholder would otherwise hold the request
-            // frame after frame forever
-            if started.elapsed() >= frame_deadline {
-                return Err("meow-rs /memory feed stalled before a sample".into());
-            }
-            let chunk = tokio::time::timeout(frame_deadline, response.chunk())
-                .await
-                .map_err(|_| "meow-rs /memory feed stalled before a sample".to_string())?
-                .map_err(|e| format!("meow-rs /memory read failed: {e}"))?
-                .ok_or_else(|| "meow-rs /memory feed closed early".to_string())?;
-            buf.extend_from_slice(&chunk);
+        // The wall-clock bound of the whole read: a feed that never leaves
+        // the zero placeholder would otherwise hold the request frame after
+        // frame forever
+        while started.elapsed() < frame_deadline {
+            read_memory_chunk(&mut response, frame_deadline, &mut buf).await?;
             // A frame is a small JSON document; a buffer that grows past
             // the cap is not the feed it claims to be
             if buf.len() > MAX_BODY_BYTES {
                 return Err("meow-rs /memory frame exceeds the read cap".into());
             }
-            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = buf.drain(..=pos).collect();
-                let text = String::from_utf8_lossy(&line);
-                let frame: serde_json::Value = serde_json::from_str(text.trim())
-                    .map_err(|e| format!("bad /memory frame: {e}"))?;
-                let Some(inuse) = frame.get("inuse").and_then(|v| v.as_u64()) else {
-                    return Err("meow-rs /memory frame has no inuse field".into());
-                };
-                if inuse == 0 {
-                    // The zero placeholder, or a kernel that has not
-                    // accounted anything yet
-                    continue;
-                }
-                return Ok(MeowMemory {
-                    rss_bytes: inuse,
-                    os_limit_bytes: frame.get("oslimit").and_then(|v| v.as_u64()).unwrap_or(0),
-                });
+            if let Some(memory) = take_memory_sample(&mut buf)? {
+                return Ok(memory);
             }
         }
+        Err("meow-rs /memory feed stalled before a sample".into())
     }
 
     /// `PUT /configs`, hot-reload the generated Clash YAML without
@@ -598,49 +685,7 @@ impl MeowClient {
             Ok(text) => text,
             Err(error) => return DelayOutcome::ServiceUnavailable(error),
         };
-        let body: serde_json::Value = match serde_json::from_str(text.trim()) {
-            Ok(body) => body,
-            // A body that is not JSON still carries a verdict when the
-            // status is one (503/504, or a 400 naming a proxy fault): the
-            // raw text becomes the message and the proxy is charged
-            Err(_) => {
-                let message = text.trim();
-                if is_tunnel_verdict(status.as_u16(), message) {
-                    return DelayOutcome::ProxyFailed(format!("{status}: {message}"));
-                }
-                if status.as_u16() == 404 {
-                    return DelayOutcome::Refused(format!("{status}: {message}"));
-                }
-                return DelayOutcome::ServiceUnavailable(format!("bad delay payload: {text}"));
-            }
-        };
-
-        if status.is_success() {
-            if let Some(delay) = body.get("delay").and_then(|v| v.as_u64()) {
-                return DelayOutcome::Ok(delay);
-            }
-            return DelayOutcome::ServiceUnavailable("delay response has no delay field".into());
-        }
-
-        // The delay endpoint reports the tunnel outcome and nothing else:
-        // 503 a transport failure, 504 a missed deadline, both a verdict
-        // about this proxy. A 404 is the engine saying it has no such
-        // proxy; every other status (wrong token, rate limit) is a fault
-        // of the engine itself
-        let message = body
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown error")
-            .to_string();
-        if is_tunnel_verdict(status.as_u16(), &message) {
-            // The status stays in the text: 503, 504 and a tunnel 400
-            // have to stay distinguishable in `probe_results.error`
-            DelayOutcome::ProxyFailed(format!("{status}: {message}"))
-        } else if status.as_u16() == 404 {
-            DelayOutcome::Refused(format!("{status}: {message}"))
-        } else {
-            DelayOutcome::ServiceUnavailable(format!("{status}: {message}"))
-        }
+        judge_delay(status, &text)
     }
 
     /// `check_delay`, retrying only `ServiceUnavailable`. A `ProxyFailed`
@@ -1252,6 +1297,55 @@ mod tests {
         }
     }
 
+    /// A refusal spelled in plain text is still a refusal: the engine is
+    /// healthy and has no such proxy, so there is no verdict to charge and
+    /// no reason to retry.
+    #[tokio::test]
+    async fn a_non_json_refusal_is_still_refused() {
+        let client = plain_delay_client(404, "resource not found").await;
+        match client
+            .check_delay("fumox-1", "http://cp.cloudflare.com")
+            .await
+        {
+            DelayOutcome::Refused(message) => {
+                assert!(message.contains("resource not found"), "{message}")
+            }
+            other => panic!("a plain-text 404 must be Refused, got {other:?}"),
+        }
+    }
+
+    /// A plain-text answer that is neither a verdict nor a refusal is an
+    /// engine fault, and it has to name the body the probe could not read.
+    #[tokio::test]
+    async fn a_non_json_engine_error_names_the_unreadable_body() {
+        let client = plain_delay_client(500, "boom").await;
+        match client
+            .check_delay("fumox-1", "http://cp.cloudflare.com")
+            .await
+        {
+            DelayOutcome::ServiceUnavailable(error) => {
+                assert!(error.contains("bad delay payload: boom"), "{error}")
+            }
+            other => panic!("a plain-text 500 must be ServiceUnavailable, got {other:?}"),
+        }
+    }
+
+    /// An oversized delay body is an engine malfunction, not a pass: it is
+    /// rejected at the shared read cap instead of being buffered whole.
+    #[tokio::test]
+    async fn an_oversized_delay_body_is_not_a_pass() {
+        let client = plain_delay_client(200, &"x".repeat(200_000)).await;
+        match client
+            .check_delay("fumox-1", "http://cp.cloudflare.com")
+            .await
+        {
+            DelayOutcome::ServiceUnavailable(error) => {
+                assert!(error.contains("exceeds the"), "{error}")
+            }
+            other => panic!("an oversized body must not be a pass, got {other:?}"),
+        }
+    }
+
     /// A status meow never uses for a probe result is engine trouble, and
     /// must still reach the retry/abort path.
     #[tokio::test]
@@ -1333,6 +1427,17 @@ mod tests {
                 "{addr} must be accepted"
             );
         }
+    }
+
+    /// A controller *name* is network-reachable until it is resolved, so
+    /// the token rule applies to it from the very start: an unauthenticated
+    /// one is refused, and the same name with a token is accepted (and
+    /// vetted again before every batch, see [`MeowClient::verify_address`]).
+    #[test]
+    fn a_controller_name_counts_as_network_reachable() {
+        let error = client_error(&meow_config("ctrl.internal:9090", ""));
+        assert!(error.contains("meow.api_token"), "{error}");
+        assert!(MeowClient::new(&meow_config("ctrl.internal:9090", "s3cr3t")).is_ok());
     }
 
     /// A public resolution of the controller name is refused with the host
@@ -1567,6 +1672,21 @@ mod tests {
         MeowClient::new(&meow_config(&addr, "")).unwrap()
     }
 
+    /// A client whose delay endpoint answers with a fixed status and a body
+    /// that is not JSON.
+    async fn plain_delay_client(status: u16, body: &str) -> MeowClient {
+        let body = body.to_string();
+        let app = Router::new().route(
+            "/proxies/{name}/delay",
+            get(move || {
+                let body = body.clone();
+                async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }
+            }),
+        );
+        let addr = spawn_mock(app).await;
+        MeowClient::new(&meow_config(&addr, "")).unwrap()
+    }
+
     /// A client whose `/version` answers with a fixed status and body.
     async fn version_client(status: axum::http::StatusCode, body: &'static str) -> MeowClient {
         let app = Router::new().route("/version", get(move || async move { (status, body) }));
@@ -1575,10 +1695,10 @@ mod tests {
     }
 
     /// A raw `/memory` feed: the given chunks are written with chunked
-    /// encoding (the real feed never ends). `terminate` ends the body
-    /// the way a well-behaved server does; without it the feed simply
-    /// stops, which is the stall the probe has to notice.
-    async fn memory_feed_server(chunks: Vec<Vec<u8>>, terminate: bool) -> String {
+    /// encoding (the real feed never ends), `gap` apart. `terminate` ends
+    /// the body the way a well-behaved server does; without it the feed
+    /// simply stops, which is the stall the probe has to notice.
+    async fn memory_feed_server(chunks: Vec<Vec<u8>>, terminate: bool, gap: Duration) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -1611,6 +1731,9 @@ mod tests {
                 socket.write_all(&chunk).await.unwrap();
                 socket.write_all(b"\r\n").await.unwrap();
                 socket.flush().await.unwrap();
+                if !gap.is_zero() {
+                    tokio::time::sleep(gap).await;
+                }
             }
             if terminate {
                 socket.write_all(b"0\r\n\r\n").await.unwrap();
@@ -1638,7 +1761,7 @@ mod tests {
     async fn a_broken_memory_feed_is_reported_as_broken() {
         let placeholder = b"{\"inuse\":0,\"oslimit\":0}\n".to_vec();
 
-        let stalled = memory_feed_server(vec![placeholder.clone()], false).await;
+        let stalled = memory_feed_server(vec![placeholder.clone()], false, Duration::ZERO).await;
         let client = memory_client(&stalled);
         let error = tokio::time::timeout(std::time::Duration::from_secs(8), client.memory())
             .await
@@ -1646,13 +1769,33 @@ mod tests {
             .expect_err("a stalled feed is an error");
         assert!(error.contains("stalled"), "{error}");
 
-        let closed = memory_feed_server(vec![placeholder], true).await;
+        let closed = memory_feed_server(vec![placeholder], true, Duration::ZERO).await;
         let client = memory_client(&closed);
         let error = tokio::time::timeout(std::time::Duration::from_secs(8), client.memory())
             .await
             .expect("the feed must not hang forever")
             .expect_err("a closed feed is an error");
         assert!(error.contains("closed early"), "{error}");
+    }
+
+    /// A feed that keeps delivering the zero placeholder never leaves it.
+    /// Every frame arrives well inside the per-frame deadline, so only the
+    /// wall-clock bound of the whole read can end the request — without it
+    /// the probe would hold it frame after frame forever.
+    #[tokio::test]
+    async fn a_feed_that_never_leaves_the_placeholder_is_cut_off() {
+        let placeholder = b"{\"inuse\":0,\"oslimit\":0}\n".to_vec();
+        let frames = vec![placeholder; 40];
+        let addr = memory_feed_server(frames, false, Duration::from_millis(100)).await;
+        let mut config = meow_config(&addr, "");
+        config.timeout_secs = 1;
+        let client = MeowClient::new(&config).unwrap();
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(8), client.memory())
+            .await
+            .expect("the feed must not hang forever")
+            .expect_err("a feed of placeholders is an error");
+        assert!(error.contains("stalled"), "{error}");
     }
 
     /// The sample may arrive in pieces: a frame split across two writes
@@ -1662,7 +1805,7 @@ mod tests {
         let placeholder = b"{\"inuse\":0,\"oslimit\":0}\n".to_vec();
         let head = b"{\"inuse\":25780224,\"oslim".to_vec();
         let tail = b"it\":2147483648}\n".to_vec();
-        let addr = memory_feed_server(vec![placeholder, head, tail], true).await;
+        let addr = memory_feed_server(vec![placeholder, head, tail], true, Duration::ZERO).await;
         let client = memory_client(&addr);
 
         let mem = client.memory().await.expect("memory sample");
@@ -1674,10 +1817,21 @@ mod tests {
     /// understand: an error, never a reading of "0 bytes".
     #[tokio::test]
     async fn a_memory_frame_without_inuse_is_an_error() {
-        let addr = memory_feed_server(vec![b"{\"oslimit\":0}\n".to_vec()], true).await;
+        let addr =
+            memory_feed_server(vec![b"{\"oslimit\":0}\n".to_vec()], true, Duration::ZERO).await;
         let client = memory_client(&addr);
         let error = client.memory().await.expect_err("no inuse field");
         assert!(error.contains("no inuse field"), "{error}");
+    }
+
+    /// A frame that is not a JSON document at all is just as unreadable:
+    /// an error, never a reading.
+    #[tokio::test]
+    async fn a_memory_frame_that_is_not_json_is_an_error() {
+        let addr = memory_feed_server(vec![b"not json\n".to_vec()], true, Duration::ZERO).await;
+        let client = memory_client(&addr);
+        let error = client.memory().await.expect_err("a garbage frame");
+        assert!(error.contains("bad /memory frame"), "{error}");
     }
 
     /// A frame bigger than the read cap is not the feed it claims to be:
@@ -1685,10 +1839,36 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_memory_frame_is_rejected() {
         let oversized = vec![b'x'; 70_000];
-        let addr = memory_feed_server(vec![oversized], true).await;
+        let addr = memory_feed_server(vec![oversized], true, Duration::ZERO).await;
         let client = memory_client(&addr);
         let error = client.memory().await.expect_err("an oversized frame");
         assert!(error.contains("exceeds the read cap"), "{error}");
+    }
+
+    /// A controller that refuses `/memory` is an error, never a zero
+    /// reading: the panel would render a dead-looking kernel.
+    #[tokio::test]
+    async fn a_refused_memory_request_is_an_error() {
+        let app = Router::new().route(
+            "/memory",
+            get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        );
+        let addr = spawn_mock(app).await;
+        let client = MeowClient::new(&meow_config(&addr, "")).unwrap();
+
+        let error = client.memory().await.expect_err("a 500 is an error");
+        assert!(error.contains("meow-rs /memory returned 500"), "{error}");
+    }
+
+    /// A controller that is not there is a transport error, not a sample.
+    #[tokio::test]
+    async fn an_unreachable_controller_fails_memory() {
+        let client = MeowClient::new(&meow_config("127.0.0.1:1", "")).unwrap();
+        let error = client
+            .memory()
+            .await
+            .expect_err("nothing listens on port 1");
+        assert!(error.contains("unreachable"), "{error}");
     }
 
     /// The `/listeners` reply is a list of name/port pairs: the kernel

@@ -528,11 +528,16 @@ mod agreement {
     /// schemes that could drift from the encoders'.
     #[test]
     fn the_skipped_count_matches_what_the_encoders_drop() {
+        // The mix is deliberately asymmetric for both encoders: sing-box
+        // keeps Vless/Vmess/Trojan and drops Tuic/Snell, Clash keeps all
+        // but Tuic, so a count of the kept entries can never equal the
+        // skipped count by coincidence
         let entries = vec![
             entry(Scheme::Vless, &[]),
             entry(Scheme::Tuic, &[]),
             entry(Scheme::Vmess, &[]),
             entry(Scheme::Snell, &[]),
+            entry(Scheme::Trojan, &[]),
         ];
         let clash_doc: serde_norway::Value =
             serde_norway::from_str(&clash::encode_clash(&entries)).expect("clash YAML");

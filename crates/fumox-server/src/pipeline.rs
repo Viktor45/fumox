@@ -4019,4 +4019,279 @@ mod tests {
             "a poisoned lock must not take every later render down"
         );
     }
+
+    /// The `speed` section validates both raw JSON numbers field by field:
+    /// out-of-range values are localized errors, the documented boundaries
+    /// (0..=100_000 mbps, 1..=30 days) compile, and the 30-day cap is the
+    /// product `30 * 24 * 3600`, not a sum.
+    #[test]
+    fn speed_section_validates_field_ranges_and_accepts_boundaries() {
+        for min in [json!(-0.1), json!(-1), json!(100_000.1), json!(100_001)] {
+            let errors = CompiledPipeline::from_json(Some(&json!({
+                "version": 1,
+                "speed": { "min_mbps": min }
+            })))
+            .unwrap_err();
+            assert_eq!(errors.len(), 1, "min_mbps={min}: {errors:?}");
+            assert_eq!(errors[0].key, "pipeline.invalid_speed_min", "{min}");
+            assert_eq!(errors[0].args, [min.to_string()], "{min}");
+        }
+        for min in [json!(0), json!(0.0), json!(100_000)] {
+            CompiledPipeline::from_json(Some(&json!({
+                "version": 1,
+                "speed": { "min_mbps": min }
+            })))
+            .unwrap_or_else(|errors| panic!("min_mbps={min} must compile: {errors:?}"));
+        }
+
+        for age in [json!(0), json!(-1), json!(2_592_001)] {
+            let errors = CompiledPipeline::from_json(Some(&json!({
+                "version": 1,
+                "speed": { "max_age_secs": age }
+            })))
+            .unwrap_err();
+            assert_eq!(errors.len(), 1, "max_age_secs={age}: {errors:?}");
+            assert_eq!(errors[0].key, "pipeline.invalid_speed_max_age", "{age}");
+            assert_eq!(errors[0].args, [age.to_string()], "{age}");
+        }
+        // 30 * 24 * 3600 = 2_592_000: the whole window is accepted
+        for age in [json!(1), json!(86_431), json!(30 * 24 * 3600)] {
+            CompiledPipeline::from_json(Some(&json!({
+                "version": 1,
+                "speed": { "max_age_secs": age }
+            })))
+            .unwrap_or_else(|errors| panic!("max_age_secs={age} must compile: {errors:?}"));
+        }
+    }
+
+    /// `match` and `flags` are both meaningless on a `target: "asn"` rule:
+    /// each one set alone is its own field error.
+    #[test]
+    fn drop_asn_target_rejects_match_and_flags_independently() {
+        let result = CompiledPipeline::from_json(Some(&json!({
+            "version": 1,
+            "drop": [{ "target": "asn", "match": "x", "asns": ["24940"] }]
+        })));
+        let issues = result.expect_err("match on an asn rule must fail");
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.key == "pipeline.asn_target_rejects_match"),
+            "expected rejects-match error, got {issues:?}"
+        );
+
+        let result = CompiledPipeline::from_json(Some(&json!({
+            "version": 1,
+            "drop": [{ "target": "asn", "flags": "i", "asns": ["24940"] }]
+        })));
+        let issues = result.expect_err("flags on an asn rule must fail");
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.key == "pipeline.asn_target_rejects_match"),
+            "expected rejects-match error, got {issues:?}"
+        );
+
+        assert!(
+            CompiledPipeline::from_json(Some(&json!({
+                "version": 1,
+                "drop": [{ "target": "asn", "asns": ["24940"] }]
+            })))
+            .is_ok(),
+            "a clean asn rule compiles"
+        );
+    }
+
+    /// The compile cache keeps distinct configs side by side: a clear on
+    /// every insert would turn it into a one-entry cache and defeat the
+    /// serving-side compile cache.
+    #[test]
+    fn the_compile_cache_keeps_more_than_one_config() {
+        COMPILE_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let first = CompiledPipeline::from_json_cached(Some(&json!({
+            "version": 1,
+            "sort": { "by": "name" }
+        })))
+        .unwrap();
+        let second = CompiledPipeline::from_json_cached(Some(&json!({
+            "version": 1,
+            "sort": { "by": "latency" }
+        })))
+        .unwrap();
+        assert!(matches!(&first.sort_by, SortBy::Name));
+        assert!(matches!(&second.sort_by, SortBy::Latency));
+        let len = COMPILE_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        assert!(
+            len >= 2,
+            "both distinct compiles must stay cached, got {len}"
+        );
+        // A hit returns the cached entry, still intact
+        let again = CompiledPipeline::from_json_cached(Some(&json!({
+            "version": 1,
+            "sort": { "by": "name" }
+        })))
+        .unwrap();
+        assert!(matches!(&again.sort_by, SortBy::Name));
+    }
+
+    /// The drop pass reports a short ASN slice (the truncation that silently
+    /// skips ASN rules) with a WARN when the pipeline carries an ASN rule,
+    /// and stays quiet when the slice matches the entries: equal lengths
+    /// are not a mismatch.
+    #[test]
+    fn drop_survivors_warns_when_asns_are_short_and_stays_quiet_when_they_match() {
+        let compiled = CompiledPipeline::from_json(Some(&json!({
+            "version": 1,
+            "drop": [{ "target": "asn", "asns": ["24940"] }]
+        })))
+        .unwrap();
+        let entries = vec![entry("a", "h1.example.com"), entry("b", "h2.example.com")];
+
+        let (logs, _guard) = capture_logs(tracing::Level::DEBUG);
+        let survivors = compiled.drop_survivors(&entries, &[], "test-source");
+        assert_eq!(survivors, vec![true, true]);
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("fewer resolved ASNs than entries"),
+            "a short ASN slice with an ASN drop rule must warn: {logs}"
+        );
+
+        let (logs, _guard) = capture_logs(tracing::Level::DEBUG);
+        let survivors = compiled.drop_survivors(&entries, &[None, None], "test-source");
+        assert_eq!(survivors, vec![true, true]);
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("fewer resolved ASNs than entries"),
+            "equal lengths are not a mismatch: {logs}"
+        );
+    }
+
+    /// The `filter.loc` allowlist keeps only the listed locations: an
+    /// unlisted or unresolved location is dropped.
+    #[tokio::test]
+    async fn trace_loc_allowlist_keeps_listed_and_drops_the_rest() {
+        let compiled = CompiledPipeline::from_json(Some(&json!({
+            "version": 1,
+            "filter": { "loc": ["de"] }
+        })))
+        .unwrap();
+        let with_loc = |name: &str, host: &str, loc: Option<&str>| {
+            let mut c = candidate(name, Scheme::Vless, host);
+            c.cf_loc = loc.map(str::to_string);
+            c
+        };
+        let out = compiled
+            .apply(
+                vec![
+                    with_loc("kept", "h1.example.com", Some("DE")),
+                    with_loc("kept-lower", "h2.example.com", Some("de")),
+                    with_loc("other", "h3.example.com", Some("NL")),
+                    with_loc("missing", "h4.example.com", None),
+                ],
+                &inactive_geo(),
+            )
+            .await;
+        let names: Vec<&str> = out.iter().map(|c| c.entry.name.as_str()).collect();
+        assert_eq!(names, ["kept", "kept-lower"]);
+    }
+
+    /// A rename rule that rejected nothing must not emit the
+    /// invalid-rewrite WARN: the skip report is per rule, only when a
+    /// rewrite actually produced an invalid value.
+    #[tokio::test]
+    async fn a_clean_rename_rule_does_not_warn() {
+        let (captured, _guard) = capture_logs(tracing::Level::INFO);
+        let compiled = CompiledPipeline::from_json(Some(&json!({
+            "version": 1,
+            "rename": [{ "match": "free", "replace": "paid" }]
+        })))
+        .unwrap();
+        let out = compiled
+            .apply(
+                vec![candidate("free node", Scheme::Vless, "h.example.com")],
+                &inactive_geo(),
+            )
+            .await;
+        assert_eq!(out[0].entry.name, "paid node");
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("rename rule produced an invalid value"),
+            "a rule that rejected nothing must not warn: {logs}"
+        );
+    }
+
+    /// Exactly `ASN_FILL_HOST_BUDGET` unique hosts is not an exhausted
+    /// budget: every host is resolved and no truncation warning fires.
+    #[tokio::test]
+    async fn the_fill_at_exact_budget_does_not_warn_about_exhaustion() {
+        let (captured, _guard) = capture_logs(tracing::Level::WARN);
+        let mut candidates: Vec<Candidate> = (0..ASN_FILL_HOST_BUDGET)
+            .map(|idx| candidate_with_asn(&format!("n{idx}"), None))
+            .collect();
+        let geo = FakeGeo::default();
+        fill_missing_asns(&mut candidates, &geo).await;
+        assert_eq!(geo.calls(), ASN_FILL_HOST_BUDGET);
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("ASN fill budget exhausted"),
+            "exactly the budget is not exhausted: {logs}"
+        );
+    }
+
+    /// A rejected rewrite value is logged as-is when short, and capped to
+    /// 128 chars plus one ellipsis when longer (measured in chars, so
+    /// multi-byte values are not cut mid-character).
+    #[test]
+    fn truncate_for_log_keeps_short_values_and_caps_long_ones() {
+        assert_eq!(truncate_for_log("short"), "short");
+        assert_eq!(truncate_for_log(""), "");
+        let exact = "a".repeat(128);
+        assert_eq!(truncate_for_log(&exact), exact);
+
+        let long = "b".repeat(200);
+        let truncated = truncate_for_log(&long);
+        assert_eq!(truncated.chars().count(), 129);
+        assert!(truncated.starts_with(&"b".repeat(128)));
+        assert!(truncated.ends_with('…'));
+
+        let multibyte = "é".repeat(130);
+        let truncated = truncate_for_log(&multibyte);
+        assert_eq!(truncated.chars().count(), 129);
+        assert!(truncated.ends_with('…'));
+    }
+
+    /// The geo-enrich step renders the row's speed and trace facts through
+    /// `Candidate::trace_facts`: every trace placeholder carries the stored
+    /// value, not an empty default.
+    #[tokio::test]
+    async fn geo_enrich_renders_the_rows_speed_and_trace_facts() {
+        let compiled = CompiledPipeline::from_json(Some(&json!({
+            "version": 1,
+            "geo": {
+                "enabled": true,
+                "template": "{speed}|{colo}|{loc}|{warp}|{egress_country}|{egress_asn}|{name}"
+            }
+        })))
+        .unwrap();
+        let geo = FakeGeo {
+            asn: Some(15169),
+            active: true,
+            ..Default::default()
+        };
+        let mut c = candidate("node", Scheme::Vless, "h.example.com");
+        c.speed_mbps = Some(50.0);
+        c.cf_colo = Some("FRA".into());
+        c.cf_loc = Some("DE".into());
+        c.cf_warp = Some("off".into());
+        c.egress_country = Some("US".into());
+        c.egress_asn = Some(15169);
+        let out = compiled.apply_per_source(vec![c], &geo).await;
+        assert_eq!(out[0].entry.name, "50.0|FRA|DE|off|US|AS15169|node");
+    }
 }

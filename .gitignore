@@ -51,7 +51,6 @@ out/
 # never commit it. Recreate locally from public subscriptions if needed;
 # fixture tests skip themselves when the file is absent.
 test.txt
-
 test2.txt
 
 # Debug-only parser fixtures: may contain non-public confidential data,
@@ -63,4 +62,6 @@ test-sing2.txt
 .metrics/
 tools/
 fumox.wiki/
-
+prompt.txt
+mutate.md
+AGENTS.md

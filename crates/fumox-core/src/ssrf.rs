@@ -1336,4 +1336,147 @@ mod tests {
         assert_eq!(pick_vetted(&v4_only, IpFamily::Ipv6), None);
         assert_eq!(pick_vetted(&[], IpFamily::Any), None);
     }
+
+    /// The special-purpose IPv4 blocks keep their exact boundaries and class
+    /// codes: `198.18.0.0/15` is both /16 halves, `198.51.100.0/24` and
+    /// `203.0.113.0/24` are only those /24s, and the surrounding public space
+    /// stays reachable.
+    #[test]
+    fn special_purpose_ipv4_blocks_are_exact() {
+        for addr in [
+            "198.18.0.1",
+            "198.19.0.1",
+            "198.19.255.255",
+            "198.20.0.1",
+            "198.4.5.6",
+            "198.51.101.1",
+            "198.4.100.1",
+            "203.0.114.1",
+            "203.0.0.1",
+            "203.1.113.1",
+            "203.1.2.3",
+        ] {
+            let expected = match addr {
+                "198.18.0.1" | "198.19.0.1" | "198.19.255.255" => Err(DenialReason::Benchmark),
+                "198.51.101.1" | "198.4.100.1" | "203.0.114.1" | "203.0.0.1" | "203.1.113.1"
+                | "203.1.2.3" | "198.20.0.1" | "198.4.5.6" => Ok(()),
+                _ => unreachable!("unexpected test address {addr}"),
+            };
+            assert_eq!(check_ip(ip(addr), false), expected, "{addr}");
+        }
+        assert_eq!(
+            check_ip(ip("198.51.100.1"), false),
+            Err(DenialReason::TestNet)
+        );
+        assert_eq!(
+            check_ip(ip("203.0.113.1"), false),
+            Err(DenialReason::TestNet)
+        );
+    }
+
+    /// Public IPv6 space around the transition and special-purpose prefixes
+    /// must not be caught by a widened `||` predicate: every address here is
+    /// globally routable and carries 127.0.0.1 (or similar) only in bytes the
+    /// original rules do not inspect.
+    #[test]
+    fn ipv6_public_addresses_pass_untouched_by_the_special_prefix_rules() {
+        for addr in [
+            // Public 2001::/16 and a public address with segments[1] == 0:
+            // neither is Teredo 2001:0000::/32.
+            "2001:4860:4860::8888",
+            "2606:0:4700::1111",
+            // Public address matching segments[3..5] == 0, 0xffff, 0: not
+            // IPv4-translated ::ffff:0:0:0/96, which is zero in segments[0..3].
+            "2606:0:0:0:ffff:0:7f00:1",
+            // Public address with 0xffff at segments[4] but non-zero prefix.
+            "2606:4700:1234:5678:ffff:0:7f00:1",
+            // Public addresses with segments[2] == 1 or zero middle segments:
+            // neither is the 64:ff9b:1::/48 local-use NAT64 prefix.
+            "2606:4700:1::1111",
+            "2606:4700::7f00:1",
+            // 64::/16 and 64:ff9b:2::/48 are not the 64:ff9b::/96 well-known
+            // prefix nor the 64:ff9b:1::/48 local-use prefix.
+            "64:1:2::1",
+            "64:1:2::7f00:1",
+            "64:ff9b:2::7f00:1",
+        ] {
+            assert_eq!(check_ip(ip(addr), false), Ok(()), "{addr} must be public");
+        }
+        // The local-use prefix is refused as a whole, public payload or not:
+        // a widened well-known-prefix condition must not fall through to Ok.
+        assert_eq!(
+            check_ip(ip("64:ff9b:1::808:808"), false),
+            Err(DenialReason::Nat64LocalUse)
+        );
+        // The widened well-known predicate must not shadow the 6to4 or the
+        // documentation block either: public low 32 bits do not make these
+        // addresses public. (0.0.0.0 is caught as Unspecified by is_unspecified.)
+        assert_eq!(
+            check_ip(ip("2002:0:0::808:808"), false),
+            Err(DenialReason::Unspecified)
+        );
+        assert_eq!(
+            check_ip(ip("2001:db8::808:808"), false),
+            Err(DenialReason::TestNet)
+        );
+    }
+
+    /// The two IPv6 special-purpose blocks keep distinct denial classes:
+    /// `2001:db8::/32` is documentation, `2001:2::/48` is benchmarking.
+    #[test]
+    fn ipv6_documentation_and_benchmark_reasons_are_distinguished() {
+        assert_eq!(
+            check_ip(ip("2001:db8::1"), false),
+            Err(DenialReason::TestNet)
+        );
+        assert_eq!(
+            check_ip(ip("2001:2::1"), false),
+            Err(DenialReason::Benchmark)
+        );
+    }
+
+    /// The per-host cap must hold for a single-family answer too: with one
+    /// reserved slot the remaining budget is `MAX_VETTED_ADDRESSES - 1`, not
+    /// the whole cap.
+    #[test]
+    fn address_cap_holds_for_a_single_family_answer() {
+        let v4s: Vec<IpAddr> = (1..=6).map(|i| ip(&format!("93.184.216.{i}"))).collect();
+        let vetted = vet_resolved_addrs("v4.example.com", false, v4s.clone()).unwrap();
+        assert_eq!(vetted.len(), MAX_VETTED_ADDRESSES);
+        assert_eq!(vetted, v4s[..MAX_VETTED_ADDRESSES].to_vec());
+
+        let v6s: Vec<IpAddr> = (1..=6)
+            .map(|i| ip(&format!("2606:4700:4700::{i:x}")))
+            .collect();
+        let vetted = vet_resolved_addrs("v6.example.com", false, v6s.clone()).unwrap();
+        assert_eq!(vetted.len(), MAX_VETTED_ADDRESSES);
+        assert_eq!(vetted, v6s[..MAX_VETTED_ADDRESSES].to_vec());
+    }
+
+    /// `is_public` is the inverse of the private-address policy and is used
+    /// for the controller-address rule: it must accept public space and reject
+    /// every non-public range.
+    #[test]
+    fn is_public_matches_the_policy() {
+        for addr in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(is_public(ip(addr)), "{addr} must be public");
+        }
+        for addr in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "192.168.1.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public(ip(addr)), "{addr} must not be public");
+        }
+    }
 }

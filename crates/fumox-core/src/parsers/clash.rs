@@ -679,4 +679,51 @@ proxy-groups:
         assert_eq!(result.entries.len(), crate::parsers::MAX_ENTRIES);
         assert_eq!(result.skipped, 5);
     }
+
+    /// Run `parse_payload` under a scoped `WARN` subscriber and return the
+    /// captured log, so the per-payload summary line is observable.
+    fn parse_payload_capturing_warnings(yaml: &str) -> String {
+        let (make_writer, captured) = crate::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+        let result = crate::logging::capture::with_default(subscriber, || parse_payload(yaml));
+        result.unwrap();
+        String::from_utf8(captured.lock().unwrap().clone()).unwrap()
+    }
+
+    /// The per-payload summary `warn!` at the end of `parse_payload` is the
+    /// only place the skip counts become visible to an operator. It must
+    /// fire when the payload skipped an item as unsupported or invalid, and
+    /// stay quiet when every item parsed: an always-on warning would lie
+    /// about a clean feed and an always-off one about a truncated feed.
+    #[test]
+    fn payload_summary_warns_only_when_items_were_skipped() {
+        let clean = "proxies:\n  - {name: ok, type: trojan, server: h, port: 443, password: p}\n";
+        let log = parse_payload_capturing_warnings(clean);
+        assert!(
+            !log.contains("clash payload parsed"),
+            "a fully parsed payload must not warn: {log}"
+        );
+
+        let unsupported_only = "proxies:\n  - {name: u, type: mieru, server: h, port: 443}\n";
+        let log = parse_payload_capturing_warnings(unsupported_only);
+        assert!(
+            log.contains("clash payload parsed")
+                && log.contains("unsupported=1")
+                && log.contains("invalid=0"),
+            "a payload with an unsupported item must warn with its counts: {log}"
+        );
+
+        let invalid_only = "proxies:\n  - {name: bad, type: ss, server: h}\n";
+        let log = parse_payload_capturing_warnings(invalid_only);
+        assert!(
+            log.contains("clash payload parsed")
+                && log.contains("unsupported=0")
+                && log.contains("invalid=1"),
+            "a payload with an invalid item must warn with its counts: {log}"
+        );
+    }
 }

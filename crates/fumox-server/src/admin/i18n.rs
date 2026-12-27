@@ -1045,4 +1045,69 @@ mod tests {
         assert_eq!(template.error_for("name"), Some("required"));
         assert_eq!(template.error_for("missing"), None);
     }
+
+    /// Capture log lines at `max` level and above into a shared buffer, the
+    /// same pattern the other log-capturing test modules use.
+    fn capture_logs(
+        max: tracing::Level,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        let (make_writer, captured) = fumox_core::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(max)
+            .with_writer(make_writer)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        crate::test_support::stabilize_callsite_interests();
+        tracing::callsite::rebuild_interest_cache();
+        (captured, guard)
+    }
+
+    /// The read error of the locales directory is attributed to its source:
+    /// a missing directory is the expected informational notice, while a
+    /// directory that exists but cannot be read (here a regular file
+    /// standing in its place) is a warning. Both leave the embedded
+    /// catalogs untouched.
+    #[test]
+    fn missing_and_unreadable_locales_dirs_log_distinct_diagnostics() {
+        let (captured, _guard) = capture_logs(tracing::Level::INFO);
+
+        let missing = std::env::temp_dir().join(format!(
+            "fumox-locales-missing-{}",
+            fumox_core::models::new_id()
+        ));
+        let locales = Locales::load(&missing);
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("locales directory not found"),
+            "a missing dir must log the informational notice: {logs}"
+        );
+        assert!(
+            !logs.contains("locales directory unreadable"),
+            "a missing dir must not be reported as unreadable: {logs}"
+        );
+        assert_eq!(locales.resolve("en").t("nav.dashboard"), "Dashboard");
+
+        captured.lock().unwrap().clear();
+        let file = std::env::temp_dir().join(format!(
+            "fumox-locales-file-{}",
+            fumox_core::models::new_id()
+        ));
+        std::fs::write(&file, b"not a directory").unwrap();
+        let locales = Locales::load(&file);
+        std::fs::remove_file(&file).unwrap();
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("locales directory unreadable"),
+            "an unreadable dir must log the warning: {logs}"
+        );
+        assert!(
+            !logs.contains("locales directory not found"),
+            "an unreadable dir must not be reported as missing: {logs}"
+        );
+        assert_eq!(locales.resolve("en").t("nav.dashboard"), "Dashboard");
+    }
 }

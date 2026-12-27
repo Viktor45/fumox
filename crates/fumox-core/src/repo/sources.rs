@@ -1238,4 +1238,44 @@ mod tests {
 
         assert_eq!(distinct_tags(&pool).await.unwrap(), vec!["eu", "paid"]);
     }
+
+    #[tokio::test]
+    async fn get_by_slug_loads_the_matching_row() {
+        let (_dir, pool) = temp_pool().await;
+        let first = sample_source("src1aaaaaaaa");
+        let second = sample_source("src2bbbbbbbb");
+        create(&pool, &first).await.unwrap();
+        create(&pool, &second).await.unwrap();
+
+        let loaded = get_by_slug(&pool, "slug-src2bbbbbbbb")
+            .await
+            .unwrap()
+            .expect("a source with that slug exists");
+        assert_eq!(loaded.id, "src2bbbbbbbb");
+        assert_eq!(loaded.slug.as_deref(), Some("slug-src2bbbbbbbb"));
+        assert!(get_by_slug(&pool, "slug-missing").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn list_slugs_returns_every_slug_in_created_order() {
+        let (_dir, pool) = temp_pool().await;
+        let mut newest = sample_source("src3cccccccc");
+        newest.created_at = 300;
+        newest.slug = Some("slug-third".into());
+        let mut oldest = sample_source("src1aaaaaaaa");
+        oldest.created_at = 100;
+        oldest.slug = Some("slug-first".into());
+        let mut bare = sample_source("src2bbbbbbbb");
+        bare.created_at = 200;
+        bare.slug = None;
+        // Insert out of created_at order: the read restores the order.
+        create(&pool, &newest).await.unwrap();
+        create(&pool, &bare).await.unwrap();
+        create(&pool, &oldest).await.unwrap();
+
+        assert_eq!(
+            list_slugs(&pool).await.unwrap(),
+            vec![Some("slug-first".into()), None, Some("slug-third".into())]
+        );
+    }
 }

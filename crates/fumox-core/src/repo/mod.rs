@@ -281,6 +281,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn meta_get_many_returns_present_keys_and_omits_absent_ones() {
+        let (_dir, pool) = temp_pool().await;
+        meta_set(&pool, "a", "1").await.unwrap();
+        meta_set(&pool, "b", "2").await.unwrap();
+        meta_set(&pool, "c", "3").await.unwrap();
+
+        let got = meta_get_many(&pool, &["a", "c", "missing"]).await.unwrap();
+        assert_eq!(
+            got,
+            HashMap::from([
+                ("a".to_string(), "1".to_string()),
+                ("c".to_string(), "3".to_string()),
+            ])
+        );
+
+        // The empty key list short-circuits to an empty map instead of
+        // building an `IN ()` query.
+        assert!(meta_get_many(&pool, &[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn meta_increment_counts_and_bootstraps() {
         let (_dir, pool) = temp_pool().await;
         assert_eq!(meta_increment(&pool, "counter").await.unwrap(), 1);

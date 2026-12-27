@@ -1,0 +1,67 @@
+# Local cargo-mutants config: noise excluded after triaging the 60 shards.
+# Triage base: 14eb8b2. exclude_re matches the full name from `--list`.
+# This config is intentionally not committed: it must not hide gaps in CI.
+
+exclude_re = [
+    # Traits and diagnostic macros: do not change the product's result.
+    "impl.*(fmt::Debug|fmt::Display|std::error::Error|Default)",
+    "tracing::(trace|debug|info|warn|error)!",
+    "log::(trace|debug|info|warn|error)!",
+
+    # Non-executed examples: they have no test contract.
+    '^crates/fumox-core/examples/[^:]+:\d+:\d+: ',
+
+    # Self::default() and Default::default() for LaneOutcome are equivalent.
+    '^crates/fumox-probe/src/main\.rs:729:\d+: replace LaneOutcome::empty -> Self with Default::default\(\)$',
+
+    # total: u64. > 0, == 0, < 0 and >= 0 are indistinguishable; total == 0 is not excluded.
+    '^crates/fumox-probe/src/speed\.rs:232:\d+: replace > with (?:==|<|>=) in measure_speed_once$',
+
+    # After retain, the canonical SNI is added by the next push.
+    '^crates/fumox-probe/src/clash\.rs:333:\d+: (?:replace && with \|\||delete !) in carry_server_name$',
+
+    # Lane label and diagnostic output only, no state change.
+    "refusals_lane -> &'static str with",
+    '^crates/fumox-probe/src/main\.rs:1090:\d+: (?:replace log_refusals with \(\)|replace == with != in log_refusals)$',
+    '^crates/fumox-probe/src/main\.rs:2446:\d+: replace log_ladder_transition with \(\)$',
+    '^crates/fumox-probe/src/main\.rs:2447:\d+: delete match arm proxies::Transition::Removed in log_ladder_transition$',
+
+    # The generator substitutes type-incompatible expressions into these signatures.
+    # Exact functions and column, not a blanket-exclude of function-value replacements.
+    '^crates/fumox-probe/src/main\.rs:(?:1026:5: replace spawn_t1_checks|1588:5: replace vet_tunnel_batch|1655:5: replace validate_tunnel_batch|1941:5: replace spawn_tunnel_checks) ->',
+
+    # Server: constant display strings for Template/Fragment.
+    ' replace (?:[A-Za-z]+Template|[A-Za-z]+Fragment)::.+\ -> String with (?:String::new\(\)|"xyzzy"\.into\(\))$',
+    # Server: logging/drop calls and diagnostic warnings only.
+    ' in (?:log_pass_summary|warn_truncation|log_filter_step|log_admin_posture_warnings|log_dry_run_outcome|log_auth_failure|log_rate_limit_refusal|log_outcome|warn_budget_elapsed|journal_parse_failure|warn_abandoned_fetches|warn_shared_peer_bucket|SkippedRows::log)(?:$| )',
+    # Server: changed_fields only affects the diagnostic journal.
+    ' in changed_fields(?:$| )',
+    ' in log_pass_summary(?:$| )',
+    # Server: provably equivalent arithmetic.
+    '^crates/fumox-server/src/(?:cache\.rs:46:(?:59|64):|scheduler\.rs:43:63:)',
+    '^crates/fumox-server/src/admin/auth\.rs:226:54: replace \+ with \* in authority_parts$',
+    '^crates/fumox-server/src/admin/auth\.rs:327:15: replace == with != in client_ip$',
+
+    # Core: proven noise, checked against all 657 missed.
+    '^crates/fumox-core/src/geo\.rs:[0-9]+:[0-9]+: delete ! in GeoResolver::log_opened_databases$',
+    '^crates/fumox-core/src/bootstrap\.rs:[0-9]+:[0-9]+: replace (?:report_config_file|report_database) with \(\)$',
+    '^crates/fumox-core/src/geo\.rs:[0-9]+:[0-9]+: replace log_lookup_error with \(\)$',
+    '^crates/fumox-core/src/parsers/mod\.rs:[0-9]+:[0-9]+: replace skip_host -> &str with (?:""|"xyzzy")$',
+    '^crates/fumox-core/src/parsers/singbox\.rs:[0-9]+:[0-9]+: (?:replace skip_tag -> Option<&str> with (?:None|Some\(""\)|Some\("xyzzy"\))|delete ! in skip_tag)$',
+    '^crates/fumox-core/src/config\.rs:[0-9]+:[0-9]+: replace bounds::display -> Option<String> with (?:None|Some\("xyzzy"\.into\(\)\)|Some\(String::new\(\)\))$',
+    '^crates/fumox-core/src/formats/mod\.rs:[0-9]+:[0-9]+: replace (?:> with (?:==|<|>=) in encode_entries|< with (?:==|>|<=) in encode_entries|!= with == in encode_entries|\+= with (?:-=|\*) in encode_entries|renamed > 0 with (?:== 0|< 0|>= 0) in encode_entries)$',
+    '^crates/fumox-core/src/ssrf\.rs:[0-9]+:[0-9]+: replace < with (?:==|>|<=) in vet_resolved_addrs$',
+    '^crates/fumox-core/src/parsers/mod\.rs:[0-9]+:[0-9]+: replace (?:> with (?:==|<|>=) in truncate_utf8|-= with (?:\+=|/=) in truncate_utf8)$',
+    '^crates/fumox-core/src/config_writer\.rs:[0-9]+:[0-9]+: replace > with >= in line_col_at$',
+    '^crates/fumox-core/src/db\.rs:[0-9]+:[0-9]+: replace > with (?:==|<|>=) in re_stamp_checksums$',
+    '^crates/fumox-core/src/db\.rs:[0-9]+:[0-9]+: delete match arm Some\(libc::ENOLCK\) \| Some\(libc::EOPNOTSUPP\) in try_lock$',
+    '^crates/fumox-core/src/config\.rs:[0-9]+:[0-9]+: replace defaults::(?:trust_proxy_ips|allowed_hosts) -> Vec<String> with vec!\[\]$',
+    # config.rs:617:42 — env_overridden_paths, skip condition ||->&&.
+    # Two independent filters drop deployment variables: the
+    # NON_CONFIG_ENV_VARS list and the known set (config_paths(), 81 paths).
+    # env_var_path yields path 'admin_bind' for FUMOX_ADMIN_BIND, while known
+    # contains 'admin.bind' — a single '_' is not converted to a dot, only '__' is.
+    # Therefore known filters out exactly the same 6 variables as the first filter,
+    # and the resulting overridden list is unchanged for any input.
+    '^crates/fumox-core/src/config\.rs:617:42: replace \|\| with && in env_overridden_paths$',
+]

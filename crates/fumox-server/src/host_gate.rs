@@ -1212,4 +1212,47 @@ mod tests {
             .is_ok()
         );
     }
+
+    /// `authority_port` is IPv6-bracket aware: the port rides on the closing
+    /// bracket, so the offset must step past `]` itself. A bracket literal
+    /// without a port or with junk riding on the bracket spells no port.
+    #[test]
+    fn authority_port_reads_bracketed_ipv6_ports() {
+        assert_eq!(authority_port("[::1]:8080"), Some(8080));
+        assert_eq!(authority_port("[2001:db8::1]:8443"), Some(8443));
+        assert_eq!(authority_port(" [::1]:8080 "), Some(8080));
+        assert_eq!(authority_port("[::1]"), None);
+        assert_eq!(authority_port("[::1]junk"), None);
+        // The unbracketed `host:port` shape still reads its port
+        assert_eq!(authority_port("vpn.example.com:8081"), Some(8081));
+    }
+
+    /// An authority that is not a `host[:port]` pair names no port: an empty
+    /// host (`:8080`) and a host containing colons (a bare IPv6 address whose
+    /// last group is digits) are not a `host:port` pair.
+    #[test]
+    fn authority_port_rejects_authorities_without_a_host_or_with_stray_colons() {
+        assert_eq!(authority_port(":8080"), None);
+        assert_eq!(authority_port("2001:db8::1:8080"), None);
+        assert_eq!(authority_port("a:b:80"), None);
+    }
+
+    /// The serve link reports the port of a bracketed IPv6 `Host` header,
+    /// and a bare IPv6 address spells no port even when its last group is
+    /// numeric: the tail of the address is not a port.
+    #[test]
+    fn build_serve_link_host_reports_port_for_bracketed_ipv6_only() {
+        let out =
+            build_serve_link_host(bind(), &host("[::1]:8080"), &HostAllowlist::default()).unwrap();
+        assert_eq!(out.host, "[::1]");
+        assert_eq!(out.port, Some(8080));
+        assert!(out.from_header);
+
+        let out =
+            build_serve_link_host(bind(), &host("2001:db8::1:8080"), &HostAllowlist::default())
+                .unwrap();
+        assert_eq!(out.host, "[2001:db8::1:8080]");
+        assert_eq!(out.port, None);
+        assert!(out.from_header);
+    }
 }

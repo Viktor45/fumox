@@ -743,4 +743,162 @@ mod tests {
             Some("US")
         );
     }
+
+    /// Capture log lines at `max` level and above, the same helper the
+    /// server's other log-asserting test modules use.
+    fn capture_logs(
+        max: tracing::Level,
+    ) -> (
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        let (make_writer, captured) = fumox_core::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(max)
+            .with_writer(make_writer)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        crate::test_support::stabilize_callsite_interests();
+        tracing::callsite::rebuild_interest_cache();
+        (captured, guard)
+    }
+
+    fn captured_text(captured: &Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+        String::from_utf8(captured.lock().unwrap().clone()).unwrap()
+    }
+
+    /// The pass summary's "still missing" figure comes from
+    /// `count_remaining`: a constant or wrong count would misreport the
+    /// backlog (or hide a database that cannot be read).
+    #[tokio::test]
+    async fn count_remaining_counts_the_rows_the_pass_could_not_fill() {
+        let pool = temp_pool().await;
+        seed_missing_rows(&pool, 2, 11).await;
+
+        assert_eq!(count_remaining(&pool, BOTH_FACTS).await, Some(2));
+
+        let geo = FakeGeo {
+            delay: Duration::ZERO,
+            stats: Arc::new(LookupStats::default()),
+        };
+        backfill_pass(&geo, &pool, BOTH_FACTS, Duration::from_secs(60)).await;
+
+        assert_eq!(count_remaining(&pool, BOTH_FACTS).await, Some(0));
+    }
+
+    /// The retry marker is a real unix timestamp: a constant clock would
+    /// make every pass either ignore or honor the retry window forever.
+    #[tokio::test]
+    async fn a_missed_lookup_is_marked_with_the_current_unix_time() {
+        let pool = temp_pool().await;
+        seed_missing_rows(&pool, 1, 12).await;
+        let geo = NoFactsGeo {
+            calls: AtomicUsize::new(0),
+        };
+
+        let before = fumox_core::models::now_ts();
+        let updated = run_backfill(&geo, &pool, Duration::from_secs(60), BOTH_FACTS).await;
+        let after = fumox_core::models::now_ts();
+
+        assert_eq!(updated, 0);
+        let row = fetch_row(&pool, "198.51.12.0").await;
+        let marked = row
+            .last_geo_attempt_at
+            .expect("a missed lookup must be marked");
+        assert!(
+            marked >= before && marked <= after,
+            "the attempt must be stamped with the current time: \
+             before={before} marked={marked} after={after}"
+        );
+    }
+
+    /// Exactly [`BATCH`] rows is the whole table: the one-row-over probe
+    /// found nothing past the batch, so the walk ends instead of chasing
+    /// another empty page.
+    #[tokio::test]
+    async fn a_page_holding_exactly_one_batch_is_the_end_of_the_walk() {
+        let pool = temp_pool().await;
+        seed_missing_rows(&pool, BATCH as usize, 13).await;
+
+        let page = fetch_page(&pool, 0, BOTH_FACTS)
+            .await
+            .expect("the batch is not empty");
+
+        assert_eq!(page.rows.len(), BATCH as usize);
+        assert!(
+            !page.has_more,
+            "a page of exactly BATCH rows had no row past it, so the walk is over"
+        );
+    }
+
+    /// The pass summary names the unfinished rows: a silent summary hides
+    /// a backlog or an unusable database from the operator.
+    #[test]
+    fn log_pass_summary_reports_the_pass_and_the_nothing_to_fill_case() {
+        let started = std::time::Instant::now();
+        let (captured, guard) = capture_logs(tracing::Level::DEBUG);
+        log_pass_summary(started, 3, Some(5));
+        drop(guard);
+        let logs = captured_text(&captured);
+        assert!(
+            logs.contains("geo backfill pass finished"),
+            "the summary line must be logged: {logs}"
+        );
+        assert!(logs.contains("updated=3"), "{logs}");
+        assert!(logs.contains("remaining=Some(5)"), "{logs}");
+
+        let (captured, guard) = capture_logs(tracing::Level::DEBUG);
+        log_pass_summary(started, 0, Some(0));
+        drop(guard);
+        let logs = captured_text(&captured);
+        assert!(
+            logs.contains("geo backfill: nothing to fill"),
+            "an idle pass logs at debug: {logs}"
+        );
+        assert!(!logs.contains("geo backfill pass finished"), "{logs}");
+    }
+
+    /// The inactive resolver path says why it skipped: a silent skip hides
+    /// a misconfigured geo database, and the resolver check is the guard
+    /// the public entry point runs before the walk.
+    #[tokio::test]
+    async fn backfill_without_resolver_logs_the_skip() {
+        let pool = temp_pool().await;
+        let inactive = Arc::new(GeoResolver::new(&GeoConfig {
+            enabled: false,
+            ..Default::default()
+        }));
+        let (captured, _guard) = capture_logs(tracing::Level::DEBUG);
+
+        backfill_missing_geo_within_budget(pool.clone(), inactive, Duration::from_secs(60)).await;
+
+        let logs = captured_text(&captured);
+        assert!(
+            logs.contains("geo resolver inactive, skipping geo backfill"),
+            "the inactive guard must log the skip: {logs}"
+        );
+    }
+
+    /// A budget that cuts the pass short warns: a silently truncated pass
+    /// looks like a complete walk with a leftover backlog.
+    #[tokio::test]
+    async fn a_pass_with_no_budget_warns_that_the_budget_elapsed() {
+        let pool = temp_pool().await;
+        seed_missing_rows(&pool, 1, 14).await;
+        let geo = NoFactsGeo {
+            calls: AtomicUsize::new(0),
+        };
+        let (captured, _guard) = capture_logs(tracing::Level::WARN);
+
+        let updated = run_backfill(&geo, &pool, Duration::ZERO, BOTH_FACTS).await;
+
+        assert_eq!(updated, 0);
+        assert_eq!(geo.calls.load(Ordering::SeqCst), 0);
+        let logs = captured_text(&captured);
+        assert!(
+            logs.contains("budget elapsed before every row missing a fact"),
+            "the budget cut must warn: {logs}"
+        );
+    }
 }

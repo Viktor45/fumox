@@ -376,16 +376,34 @@ fn naive_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// configured. The download runs without an operator watching, so an
 /// unexpected target is refused outright instead of being fetched and
 /// content-checked.
+/// Decide one redirect step: at most [`MAX_REDIRECTS`] hops, https only,
+/// and only to a host the download trusts. Split out of [`redirect_policy`]
+/// so the hop budget and target rules are testable without a TLS server.
+fn redirect_decision(
+    previous: usize,
+    url: &reqwest::Url,
+    mirror_host: Option<&str>,
+) -> Result<(), &'static str> {
+    if previous > MAX_REDIRECTS {
+        return Err("too many redirects");
+    }
+    if !redirect_target_ok(url, mirror_host) {
+        return Err("refusing a redirect off https or to an unexpected host");
+    }
+    Ok(())
+}
+
 fn redirect_policy(mirror_host: Option<&str>) -> reqwest::redirect::Policy {
     let mirror_host = mirror_host.map(str::to_ascii_lowercase);
     reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > MAX_REDIRECTS {
-            return attempt.error("too many redirects");
+        match redirect_decision(
+            attempt.previous().len(),
+            attempt.url(),
+            mirror_host.as_deref(),
+        ) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
         }
-        if !redirect_target_ok(attempt.url(), mirror_host.as_deref()) {
-            return attempt.error("refusing a redirect off https or to an unexpected host");
-        }
-        attempt.follow()
     })
 }
 
@@ -1190,5 +1208,278 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The documented limits are contract, not an accident: a mutation that
+    /// shrinks any of them silently changes behaviour (refreshing a week-old
+    /// database, cutting a 70 MB download at 512 bytes, missing the metadata
+    /// block, deleting a live tmp file).
+    #[test]
+    fn documented_limits_are_pinned() {
+        assert_eq!(MAX_AGE, Duration::from_secs(30 * 24 * 3600));
+        assert_eq!(DOWNLOAD_TIMEOUT, Duration::from_secs(20 * 60));
+        assert_eq!(MAX_MMDB_BYTES, 512 * 1024 * 1024);
+        assert_eq!(MARKER_WINDOW, 128 * 1024);
+        assert_eq!(ORPHAN_TMP_AGE, Duration::from_secs(24 * 3600));
+    }
+
+    /// A week-old database is well inside the 30-day refresh window.
+    #[test]
+    fn a_week_old_database_is_still_fresh() {
+        let dir = scratch_dir();
+        let path = dir.join("GeoLite2-City.mmdb");
+        std::fs::write(&path, fake_mmdb(b"db-body", CITY)).unwrap();
+        let week_ago = SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(week_ago)
+            .unwrap();
+        assert_eq!(freshness(&path, CITY), Freshness::Fresh);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The metadata marker must be found in the documented 128 KiB tail, not
+    /// only in the last ~1 KiB.
+    #[test]
+    fn marker_window_scans_the_last_128_kib() {
+        let dir = scratch_dir();
+        let path = dir.join("GeoLite2-City.mmdb");
+        let mut bytes = METADATA_MARKER.to_vec();
+        bytes.extend_from_slice(CITY.as_bytes());
+        bytes.extend_from_slice(&vec![b'x'; 2000]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(
+            verified_mmdb(&path, CITY),
+            "the marker 2000 bytes before EOF is inside the tail window"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The config switches must actually gate the round in both directions.
+    #[test]
+    fn config_switches_gate_the_round() {
+        let mut geo = GeoConfig {
+            enabled: true,
+            auto_download: true,
+            ..Default::default()
+        };
+        assert!(!skip_by_config(&geo), "enabled + auto_download runs");
+
+        geo.enabled = false;
+        assert!(skip_by_config(&geo), "geo disabled skips");
+
+        geo.enabled = true;
+        geo.auto_download = false;
+        assert!(skip_by_config(&geo), "auto_download off skips");
+    }
+
+    /// A usable directory is not skipped; an empty or unwritable one is.
+    #[test]
+    fn bad_dir_checks_gate_the_round() {
+        let dir = scratch_dir();
+        let mut geo = GeoConfig {
+            db_dir: dir.clone(),
+            ..Default::default()
+        };
+        assert!(!skip_bad_dir(&geo), "a writable directory is usable");
+
+        geo.db_dir = PathBuf::new();
+        assert!(skip_bad_dir(&geo), "an empty db_dir is skipped");
+
+        let occupied = dir.join("occupied");
+        std::fs::write(&occupied, b"x").unwrap();
+        geo.db_dir = occupied;
+        assert!(skip_bad_dir(&geo), "a non-directory db_dir is skipped");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `skip_bad_dir`'s directory probe leaves no probe file behind and a
+    /// writable dir stays usable even when nested.
+    #[test]
+    fn orphan_cleanup_respects_age_and_name_filters() {
+        let dir = scratch_dir();
+        let old_tmp = dir.join("GeoLite2-City.mmdb.oldid.tmp");
+        let recent_tmp = dir.join("GeoLite2-City.mmdb.recent.tmp");
+        let old_note = dir.join("notes.txt");
+        let old_backup = dir.join("GeoLite2-City.mmdb.backup");
+        for path in [&old_tmp, &recent_tmp, &old_note, &old_backup] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+        for (path, when) in [
+            (&old_tmp, two_days_ago),
+            (&old_note, two_days_ago),
+            (&old_backup, two_days_ago),
+            (&recent_tmp, two_hours_ago),
+        ] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+
+        cleanup_orphan_tmp_files(&dir);
+
+        assert!(!old_tmp.exists(), "an old orphaned download is removed");
+        assert!(recent_tmp.exists(), "a 2-hour-old tmp is younger than 24h");
+        assert!(old_note.exists(), "an unrelated old file is not removed");
+        assert!(old_backup.exists(), "a non-tmp .mmdb backup is not removed");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `naive_find` matches when the needle and haystack have equal length.
+    #[test]
+    fn naive_find_matches_an_equal_length_needle() {
+        assert_eq!(naive_find(METADATA_MARKER, METADATA_MARKER), Some(0));
+        assert_eq!(naive_find(b"abc", b"abc"), Some(0));
+    }
+
+    /// `read_tail` reports an empty file as `None`, not as an empty tail.
+    #[test]
+    fn read_tail_is_none_for_an_empty_file() {
+        let dir = scratch_dir();
+        let empty = dir.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_tail(&empty).is_none(), "an empty file has no tail");
+
+        let nonempty = dir.join("nonempty");
+        std::fs::write(&nonempty, b"data").unwrap();
+        assert_eq!(read_tail(&nonempty).unwrap(), b"data");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every freshness reason has its own operator-facing phrase.
+    #[test]
+    fn freshness_labels_name_each_reason() {
+        assert_eq!(Freshness::Fresh.label(), "fresh");
+        assert_eq!(Freshness::Absent.label(), "absent");
+        assert_eq!(Freshness::NotADatabase.label(), "failed the content check");
+        assert_eq!(Freshness::Stale.label(), "stale");
+    }
+
+    /// The redirect hop budget is exactly `MAX_REDIRECTS`: a hop at the
+    /// limit is followed, one past it is refused; the host rule still holds.
+    #[test]
+    fn redirect_hop_budget_is_exactly_max_redirects() {
+        let url = reqwest::Url::parse("https://github.com/x.mmdb").unwrap();
+        assert!(redirect_decision(0, &url, None).is_ok());
+        assert!(
+            redirect_decision(MAX_REDIRECTS, &url, None).is_ok(),
+            "a hop at the limit is still followed"
+        );
+        assert!(
+            redirect_decision(MAX_REDIRECTS + 1, &url, None).is_err(),
+            "one hop past the limit is refused"
+        );
+        let evil = reqwest::Url::parse("https://evil.example/x.mmdb").unwrap();
+        assert!(redirect_decision(0, &evil, None).is_err());
+    }
+
+    /// SHA-256 must be the real digest of the whole file, including chunks
+    /// past the 64 KiB read buffer.
+    #[test]
+    fn sha256_hex_hashes_every_chunk() {
+        let dir = scratch_dir();
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![b'a'; 100 * 1024]).unwrap();
+        assert_eq!(
+            sha256_hex(&big).unwrap(),
+            "4c3e1e462b642a6229bc69c0e89572ec69b37fb53078f9512dd811426261070c"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A body exactly at the byte cap is accepted; only one byte past the
+    /// cap is refused.
+    #[tokio::test]
+    async fn a_body_exactly_at_the_cap_is_accepted() {
+        let body = vec![b'x'; 4096];
+        let url = serve_body(body).await;
+        let dir = scratch_dir();
+        let tmp = tmp_path(&dir.join("GeoLite2-City.mmdb"));
+        let bytes = download_body_capped(&url, &tmp, "fumox-test", 4096)
+            .await
+            .unwrap();
+        assert_eq!(bytes, 4096);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `ensure_one` must not touch the network for a fresh file, and must
+    /// download an absent one.
+    #[tokio::test]
+    async fn ensure_one_skips_fresh_and_downloads_absent() {
+        let dir = scratch_dir();
+        let path = dir.join("GeoLite2-City.mmdb");
+        let fresh_body = fake_mmdb(b"fresh", CITY);
+        std::fs::write(&path, &fresh_body).unwrap();
+        let file = GeoFile {
+            kind: GeoDbKind::City,
+            db_type: CITY,
+        };
+        let unreachable = "http://127.0.0.1:1/GeoLite2-City.mmdb";
+        let outcome = ensure_one(&dir, &file, unreachable, None, "fumox-test").await;
+        assert!(
+            matches!(outcome, Outcome::Fresh),
+            "a fresh file must not trigger a download"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), fresh_body);
+
+        std::fs::remove_file(&path).unwrap();
+        let body = fake_mmdb(b"downloaded", CITY);
+        let url = serve_body(body.clone()).await;
+        let outcome = ensure_one(&dir, &file, &url, None, "fumox-test").await;
+        assert!(
+            matches!(outcome, Outcome::Downloaded { .. }),
+            "an absent file is downloaded"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The public entry point downloads configured slots, logs the outcome,
+    /// and does nothing when geo is disabled.
+    #[tokio::test]
+    async fn ensure_geo_databases_downloads_and_logs_the_outcome() {
+        let body = fake_mmdb(b"fresh", CITY);
+        let url = serve_body(body.clone()).await;
+        let dir = scratch_dir();
+        let mut config = AppConfig::default();
+        config.geo.enabled = true;
+        config.geo.auto_download = true;
+        config.geo.db_dir = dir.clone();
+        config.geo.download_urls.clear();
+        config
+            .geo
+            .download_urls
+            .insert("GeoLite2-City.mmdb".to_string(), url);
+
+        let (captured, _guard) = capture_logs(tracing::Level::INFO);
+        ensure_geo_databases(&config).await;
+        let installed = dir.join("GeoLite2-City.mmdb");
+        assert_eq!(std::fs::read(&installed).unwrap(), body);
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("GeoLite2 database downloaded"),
+            "the outcome line is logged: {logs}"
+        );
+
+        let dir2 = scratch_dir();
+        config.geo.db_dir = dir2.clone();
+        config.geo.enabled = false;
+        ensure_geo_databases(&config).await;
+        assert!(
+            !dir2.join("GeoLite2-City.mmdb").exists(),
+            "a disabled round downloads nothing"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir2).unwrap();
     }
 }

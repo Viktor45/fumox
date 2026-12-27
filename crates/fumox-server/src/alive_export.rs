@@ -1329,4 +1329,239 @@ mod tests {
         let (warn, _) = log.should_warn("repeat.example", t1 + Duration::from_secs(1));
         assert!(!warn, "a returning host must not spend the window's warns");
     }
+
+    /// The rendered body is cached for exactly one [`EXPORT_TTL_SECS`]
+    /// window: `fresh_until` is the render time plus the window, so the
+    /// processed cache serves it inside the window and re-renders it past
+    /// it. A timestamp that outlives the window would pin a stale export
+    /// in the cache indefinitely.
+    #[tokio::test]
+    async fn rendered_export_is_fresh_for_exactly_one_export_window() {
+        let pool = fumox_core::db::connect_pool(&fumox_core::config::DatabaseConfig {
+            path: std::env::temp_dir()
+                .join(format!(
+                    "fumox-alive-fresh-{}",
+                    fumox_core::models::new_id()
+                ))
+                .join("test.db"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        fumox_core::db::migrate(&pool).await.unwrap();
+        seed_alive_tier(&pool, "srcJ0000000", 2).await;
+
+        let before = fumox_core::models::now_ts();
+        let rendered = render_tier(&pool, Tier::Alive, 10).await.unwrap();
+        let after = fumox_core::models::now_ts();
+        assert!(
+            rendered.fresh_until >= before + EXPORT_TTL_SECS
+                && rendered.fresh_until <= after + EXPORT_TTL_SECS,
+            "fresh_until must be the render time plus EXPORT_TTL_SECS ({}), got {} \
+             (render time {before}..{after})",
+            EXPORT_TTL_SECS,
+            rendered.fresh_until
+        );
+        // Fresh until the window ends, stale right after it
+        assert!(rendered.is_fresh(before + EXPORT_TTL_SECS - 1));
+        assert!(!rendered.is_fresh(after + EXPORT_TTL_SECS + 1));
+    }
+
+    /// A truncated render warns once per tier per window: the second render
+    /// of the same tier inside the window stays silent. The tier key is
+    /// unique to this test so the shared `LAST_WARNING` map cannot collide
+    /// with the other tests' renders.
+    #[test]
+    fn truncated_render_warns_once_per_window_per_tier() {
+        let (make_writer, captured) = fumox_core::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        crate::test_support::stabilize_callsite_interests();
+        tracing::callsite::rebuild_interest_cache();
+
+        let tier = format!("trunc-{}", fumox_core::models::new_id());
+        warn_truncation(&tier, 2, 5);
+        warn_truncation(&tier, 2, 5);
+
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("export render truncated at the row cap"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "one warning per tier per window, not one per render: {logs}"
+        );
+        assert!(
+            lines[0].contains(&tier),
+            "the warning must name the tier: {logs}"
+        );
+    }
+
+    /// `export_date` is the UTC calendar date stamped into the download
+    /// file names (`fumox-<tier>-<date>.txt`) and the config export name:
+    /// it must be today's `YYYY-MM-DD` date, never a placeholder or empty
+    /// string.
+    #[test]
+    fn export_date_is_the_utc_calendar_date() {
+        let fmt = time::macros::format_description!("[year]-[month]-[day]");
+        let before = time::OffsetDateTime::now_utc().format(fmt).unwrap();
+        let date = export_date();
+        let after = time::OffsetDateTime::now_utc().format(fmt).unwrap();
+        assert!(
+            date == before || date == after,
+            "export_date must be today's UTC date (YYYY-MM-DD), got {date:?}, \
+             expected {before:?} or {after:?}"
+        );
+        assert_eq!(date.len(), 10, "a calendar date has ten bytes: {date:?}");
+        assert_eq!(&date[4..5], "-", "{date:?}");
+        assert_eq!(&date[7..8], "-", "{date:?}");
+    }
+
+    /// Split a logged host-reject window summary into `(total, named,
+    /// unnamed)`: the suppressed total, how many hosts the summary named,
+    /// and the `, and N more` count when that suffix was present.
+    fn parse_host_reject_summary(line: &str) -> (u64, usize, Option<u64>) {
+        let (_, rest) = line
+            .split_once("host-gate rejections: ")
+            .expect("summary line must name the dropped rejections");
+        let (total, rest) = rest
+            .split_once(" dropped to debug this window")
+            .expect("summary line must state the suppressed total");
+        let total: u64 = total.parse().expect("total must be a number");
+        let (_, named_and_more) = rest
+            .split_once("suppressed hosts: ")
+            .expect("summary line must name the suppressed hosts");
+        let named_and_more = named_and_more.trim_end_matches(['"', '\n']);
+        let (named, unnamed) = match named_and_more.rsplit_once(", and ") {
+            Some((named, more)) => (
+                named,
+                Some(
+                    more.strip_suffix(" more")
+                        .expect("the unnamed suffix must end in ` more`")
+                        .parse::<u64>()
+                        .expect("the unnamed suffix must be a number"),
+                ),
+            ),
+            None => (named_and_more, None),
+        };
+        (total, named.split(", ").count(), unnamed)
+    }
+
+    /// Host-gate rejections warn for a host's first rejection in the
+    /// window and drop to debug afterwards; when the window rolls over, the
+    /// dropped rejections are summarised, naming the suppressed hosts and
+    /// counting exactly the ones past the named-list cap as `and N more`.
+    ///
+    /// The registry is the process-wide `HOST_REJECT_LOG`, so this test
+    /// drives `should_warn_host_reject` directly with synthetic instants
+    /// far ahead of real time, opening a fresh window each round. The
+    /// expected `and N more` count is derived from the total and the named
+    /// hosts in the logged line itself: other tests sharing the static can
+    /// only add distinct hosts to both sides alike.
+    #[test]
+    fn host_reject_warns_once_and_summarises_suppressed_hosts() {
+        let (make_writer, captured) = fumox_core::logging::capture::captured_writer();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        crate::test_support::stabilize_callsite_interests();
+        tracing::callsite::rebuild_interest_cache();
+
+        let id = fumox_core::models::new_id();
+        let mut t = Instant::now() + Duration::from_secs(24 * 3_600);
+
+        // First rejection of a host in the window warns; a repeat is
+        // silenced (debug)
+        let once = format!("once-{id}.example");
+        assert!(
+            should_warn_host_reject(&once, t),
+            "the first rejection of a host must warn"
+        );
+        assert!(
+            !should_warn_host_reject(&once, t),
+            "a repeat inside the window must drop to debug"
+        );
+
+        // Spend the whole per-window warn budget so the next fresh hosts
+        // are suppressed, then roll the window: every suppressed host is
+        // named here, so the summary must carry no `, and N more` suffix
+        t += Duration::from_secs(3_601);
+        assert!(should_warn_host_reject(&format!("spend-a-{id}.example"), t));
+        for i in 0..HOST_REJECT_MAX_WARNS {
+            let _ = should_warn_host_reject(&format!("spend-a-{id}-{i}.example"), t);
+        }
+        let suppressed_a = format!("suppressed-a-{id}.example");
+        assert!(
+            !should_warn_host_reject(&suppressed_a, t),
+            "past the warn budget a fresh host must be suppressed"
+        );
+        captured.lock().unwrap().clear();
+        t += Duration::from_secs(3_601);
+        assert!(should_warn_host_reject(&format!("roll-b-{id}.example"), t));
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let summary = logs
+            .lines()
+            .find(|line| line.contains("host-gate rejections: "))
+            .unwrap_or_else(|| {
+                panic!("a window that suppressed hosts must log a summary: {logs:?}")
+            });
+        let (total, named, unnamed) = parse_host_reject_summary(summary);
+        assert!(total >= 1, "summary: {summary:?}");
+        assert!(
+            summary.contains(&suppressed_a),
+            "the suppressed host must be named: {summary:?}"
+        );
+        assert_eq!(
+            total, named as u64,
+            "every suppressed host here is named, so the total equals the named count: {summary:?}"
+        );
+        assert_eq!(
+            unnamed, None,
+            "with every suppressed host named there must be no `and N more` suffix: {summary:?}"
+        );
+
+        // Fill the named list to its cap and suppress more hosts past it:
+        // the summary must count exactly `total - named` unnamed hosts
+        t += Duration::from_secs(3_601);
+        assert!(should_warn_host_reject(&format!("spend-c-{id}.example"), t));
+        for i in 0..HOST_REJECT_MAX_WARNS {
+            let _ = should_warn_host_reject(&format!("spend-c-{id}-{i}.example"), t);
+        }
+        for i in 0..HOST_REJECT_MAX_WARNS + 16 {
+            let host = format!("suppressed-c-{id}-{i}.example");
+            assert!(
+                !should_warn_host_reject(&host, t),
+                "past the warn budget a fresh host must be suppressed: {host}"
+            );
+        }
+        captured.lock().unwrap().clear();
+        t += Duration::from_secs(3_601);
+        assert!(should_warn_host_reject(&format!("roll-d-{id}.example"), t));
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let summary = logs
+            .lines()
+            .find(|line| line.contains("host-gate rejections: "))
+            .unwrap_or_else(|| {
+                panic!("a window that suppressed hosts must log a summary: {logs:?}")
+            });
+        let (total, named, unnamed) = parse_host_reject_summary(summary);
+        assert!(
+            total > named as u64,
+            "the suppressed hosts past the named-list cap must outnumber the named ones: {summary:?}"
+        );
+        assert_eq!(
+            unnamed,
+            Some(total - named as u64),
+            "the `and N more` count must be the dropped total minus the named hosts: {summary:?}"
+        );
+    }
 }

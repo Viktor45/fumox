@@ -1806,4 +1806,176 @@ mod tests {
         }
         assert_eq!(queued.len(), 3, "the limit is reached, not hit early");
     }
+
+    /// Captures tracing output into a shared buffer so tests can assert on
+    /// the operator-facing log lines the ingest emits. A thread-local
+    /// guard is enough: the tests run on the current-thread runtime, so
+    /// every event of the pass is recorded into this buffer.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedLogs;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_logs_into(logs: &CapturedLogs) -> impl Drop {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    /// A parse failure writes a failed `fetch_log` row with the real
+    /// response status/size and the `parse_error` class, and records the
+    /// failure on the source row — nothing is silently swallowed.
+    #[tokio::test]
+    async fn a_parse_failure_is_journaled_as_a_parse_error() {
+        let body = "this is not a subscription";
+        let (_dir, pool, fetcher, source, _requests) = ingest_env(body).await;
+        let outcome =
+            ingest_source(&pool, &fetcher, &inactive_geo(), settings(), &source, false).await;
+        let IngestOutcome::ParseFailed {
+            message,
+            duration_ms,
+        } = outcome
+        else {
+            panic!("expected a parse failure, got {outcome:?}");
+        };
+
+        let rows = fetch_log::recent_for_source(&pool, &source.id, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "a parse failure writes one journal row");
+        assert_eq!(rows[0].ok, 0);
+        assert_eq!(
+            rows[0].error_class.as_deref(),
+            Some("parse_error"),
+            "the class points the operator at the feed's content"
+        );
+        assert_eq!(rows[0].http_status, Some(200), "the real response status");
+        assert_eq!(rows[0].bytes, Some(body.len() as i64));
+        assert_eq!(rows[0].proxies_found, Some(0));
+        assert_eq!(rows[0].error.as_deref(), Some(message.as_str()));
+        assert_eq!(rows[0].duration_ms, Some(duration_ms));
+        assert_eq!(rows[0].attempts, Some(1));
+
+        let stored = sources::get(&pool, &source.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.error_class,
+            Some(fumox_core::models::ErrorClass::ParseError)
+        );
+        assert_eq!(stored.last_error.as_deref(), Some(message.as_str()));
+    }
+
+    /// The "filters discarded entries" info line is emitted exactly when
+    /// something was dropped: a pass with dropped entries logs it, a clean
+    /// pass stays quiet.
+    #[tokio::test]
+    async fn the_dropped_entries_are_logged_only_when_the_filters_discarded_some() {
+        let dropped_body = "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#A\n\
+                            trojan://pw@5.6.7.8:443#B\n";
+        let (_dir, pool, fetcher, mut source, _requests) = ingest_env(dropped_body).await;
+        source.protocols = Some(vec![Scheme::Vless]);
+        let logs = CapturedLogs::default();
+        let guard = capture_logs_into(&logs);
+        let outcome =
+            ingest_source(&pool, &fetcher, &inactive_geo(), settings(), &source, false).await;
+        assert!(
+            matches!(outcome, IngestOutcome::Ok { dropped: 1, .. }),
+            "expected one entry dropped by the allowlist, got {outcome:?}"
+        );
+        assert!(
+            logs.contents()
+                .contains("the source's own filters discarded entries before reconcile"),
+            "a pass that dropped entries must log them: {}",
+            logs.contents()
+        );
+        drop(guard);
+
+        let clean_body = "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#A\n";
+        let (_dir, pool, fetcher, source, _requests) = ingest_env(clean_body).await;
+        let logs = CapturedLogs::default();
+        let _guard = capture_logs_into(&logs);
+        let outcome =
+            ingest_source(&pool, &fetcher, &inactive_geo(), settings(), &source, false).await;
+        assert!(
+            matches!(outcome, IngestOutcome::Ok { dropped: 0, .. }),
+            "expected nothing dropped, got {outcome:?}"
+        );
+        assert!(
+            !logs
+                .contents()
+                .contains("the source's own filters discarded entries before reconcile"),
+            "a pass that dropped nothing must not log a drop: {}",
+            logs.contents()
+        );
+    }
+
+    /// A pass with exactly `GEO_HOST_BUDGET` unique hosts is still within
+    /// budget: every host is resolved and no exhaustion warning is logged.
+    #[tokio::test]
+    async fn a_pass_with_exactly_the_host_budget_does_not_warn_about_exhaustion() {
+        let entries: Vec<ProxyEntry> = (0..GEO_HOST_BUDGET)
+            .map(|i| entry_with_host(&format!("host-{i}.invalid")))
+            .collect();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let geo = RecordingGeo {
+            asked: Arc::clone(&asked),
+        };
+        let logs = CapturedLogs::default();
+        let _guard = capture_logs_into(&logs);
+        let stamps = resolve_geo_stamps(&geo, &entries, None).await;
+
+        assert_eq!(stamps.len(), entries.len(), "stamps stay aligned");
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            GEO_HOST_BUDGET,
+            "every host within the budget is looked up"
+        );
+        assert!(
+            !logs
+                .contents()
+                .contains("geo lookup budget of this pass exhausted"),
+            "a pass at the budget must not warn: {}",
+            logs.contents()
+        );
+    }
+
+    /// `elapsed_ms` reports the wall-clock milliseconds since `started`; a
+    /// zero, one or negative constant would make every journaled fetch
+    /// duration meaningless.
+    #[test]
+    fn elapsed_ms_reports_the_time_since_started() {
+        let earlier = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(50))
+            .expect("the monotonic clock is far from its epoch");
+        let measured = elapsed_ms(earlier);
+        assert!(
+            measured >= 50,
+            "an instant 50ms in the past must report at least 50ms, got {measured}"
+        );
+    }
 }

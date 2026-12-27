@@ -794,6 +794,8 @@
 "set.range_ladder" = "до {steps} ступеней, каждая 1..={delay} с"
 "set.cycle_period" = "Интервал цикла"
 "set.sample_per_cycle" = "Случайная выборка за цикл"
+"set.quarantine_overflow" = "Защита карантина от переполнения (× выборка)"
+"set.quarantine_overflow_hint" = "0 отключает защиту. При превышении этого множителя sample_size самые старые строки карантина переводятся в removed до мягкого порога; при превышении двойного множителя весь карантин переводится в removed."
 "set.tcp_timeout" = "Таймаут TCP-соединения"
 "set.tls_timeout" = "Таймаут TLS-рукопожатия"
 "set.concurrency" = "Параллельных проверок"

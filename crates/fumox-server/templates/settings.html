@@ -56,6 +56,7 @@
       <tbody>
         <tr><th>{{ self.t("probe.cycle_period") }}</th><td>{{ state.probe.cycle_interval_secs }} {{ self.t("common.sec") }}</td></tr>
         <tr><th>{{ self.t("probe.sample_per_cycle") }}</th><td>{{ state.probe.sample_size }}</td></tr>
+        <tr><th>{{ self.t("set.quarantine_overflow") }}</th><td>{{ state.probe.quarantine_overflow_multiple }}×</td></tr>
         <tr><th>{{ self.t("probe.tcp_timeout") }}</th><td>{{ state.probe.connect_timeout_secs }} {{ self.t("common.sec") }}</td></tr>
         <tr><th>{{ self.t("probe.tls_timeout") }}</th><td>{{ state.probe.tls_timeout_secs }} {{ self.t("common.sec") }}</td></tr>
         <tr><th>{{ self.t("probe.concurrency") }}</th><td>{{ state.probe.concurrency }}</td></tr>

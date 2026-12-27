@@ -472,6 +472,17 @@ cycle_interval_secs = 60
 # Range: 0..=100000 (form). 0 = the cycle retires nothing and the quarantine
 # never drains. Random proxy sample per cycle (no bursts)
 sample_size = 50
+# Диапазон: 0..=1000 (форма). 0 = защита от переполнения выключена.
+# Мягкий порог = sample_size × значение: при большем количестве прокси в
+# карантине самые старые принудительно переводятся в removed до порога.
+# Жёсткий порог = 2 × мягкий: при его превышении весь карантин переводится
+# в removed. Значение 10 даёт пороги 500 и 1000 строк при sample_size = 50.
+# Range: 0..=1000 (form). 0 disables the overflow guard. Soft limit =
+# sample_size × value: above it the oldest quarantined proxies are moved to
+# removed down to the limit. Hard limit = 2 × soft: above it the whole
+# quarantine queue is moved to removed. The default 10 gives limits 500 and
+# 1000 rows at sample_size = 50.
+quarantine_overflow_multiple = 10
 # Диапазон: 1..=32 (форма).
 # Неудачных проверок подряд до карантина. Для нового прокси это T1-проверки
 # (приоритетная очередь, затем случайная выборка); провалы T2 считают в тот же

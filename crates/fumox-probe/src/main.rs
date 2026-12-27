@@ -1377,6 +1377,99 @@ async fn apply_regular_failure(ctx: &Context, id: i64, now: i64) {
 
 /// Re-check quarantined proxies whose scheduled moment has arrived.
 ///
+/// Finish the check-before-retire protocol for proxies the strict feed
+/// policy detached: a pending row that already earned its first T1/T2
+/// attempt is retired now, and a pending row of a scheme no probe can
+/// check gets an explicit unverified attempt before the same retirement.
+/// Runs once at the start of the quarantine lane (the first lane of every
+/// cycle), so the operator never sees a retired proxy without a check
+/// record and the pending set cannot collect dust.
+async fn settle_pending_retirements(ctx: &Context) {
+    match proxies::list_pending_unprobeable(&ctx.pool).await {
+        Ok(ids) if !ids.is_empty() => {
+            let now = now_ts();
+            let reason =
+                "proxy scheme cannot be checked by T1 or T2: feed-dropped row retired unverified";
+            let entries: Vec<ProbeResultEntry<'_>> = ids
+                .iter()
+                .map(|id| ProbeResultEntry {
+                    proxy_id: *id,
+                    checked_at: now,
+                    ok: false,
+                    latency_ms: None,
+                    error: Some(reason),
+                    probe_kind: T2_UNVERIFIED_KIND,
+                })
+                .collect();
+            if let Err(error) = probe_repo::insert_many(&ctx.pool, &entries).await {
+                tracing::warn!(%error, pending = ids.len(), "failed to journal unprobeable pending rows");
+                return;
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "failed to list unprobeable pending rows");
+            return;
+        }
+    }
+    match proxies::retire_pending_checked(&ctx.pool).await {
+        Ok(0) => {}
+        Ok(retired) => tracing::info!(
+            retired,
+            "feed-dropped proxies retired after their first check"
+        ),
+        Err(error) => tracing::warn!(%error, "failed to retire checked pending proxies"),
+    }
+}
+
+/// Protective overflow guard for the quarantine queue. Above the soft
+/// limit (`sample_size * quarantine_overflow_multiple`) the oldest rows
+/// are forced into `removed` down to the soft limit; above the hard limit
+/// (twice the soft one) the whole quarantine queue is drained into
+/// `removed`. `0` in the multiplier disables the guard.
+async fn enforce_quarantine_overflow(ctx: &Context) {
+    let Some((soft_limit, hard_limit)) = ctx.config.probe.quarantine_overflow_limits() else {
+        return;
+    };
+    let count = match proxies::count_quarantine(&ctx.pool).await {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(%error, "failed to count quarantine rows for the overflow guard");
+            return;
+        }
+    };
+    if count > hard_limit {
+        match proxies::quarantine_to_removed(&ctx.pool).await {
+            Ok(removed) => tracing::warn!(
+                count,
+                removed,
+                soft_limit,
+                hard_limit,
+                "quarantine overflow: hard threshold exceeded, drained the whole quarantine queue to removed"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "failed to drain the quarantine queue on hard overflow")
+            }
+        }
+        return;
+    }
+    if count > soft_limit {
+        let excess = count - soft_limit;
+        match proxies::quarantine_oldest_to_removed(&ctx.pool, excess).await {
+            Ok(removed) => tracing::warn!(
+                count,
+                removed,
+                soft_limit,
+                hard_limit,
+                "quarantine overflow: soft threshold exceeded, moved the oldest quarantined rows to removed"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "failed to trim the quarantine queue on soft overflow")
+            }
+        }
+    }
+}
+
 /// Every due row goes through the meow-rs tunnel check
 /// ([`revive_quarantined_via_t2`]): a T1 connect cannot see the tunnel, so
 /// a recheck that only proves the port answers revives a tunnel-dead proxy
@@ -1388,6 +1481,8 @@ async fn probe_due_quarantine(
     now: i64,
     cycle: Arc<Cycle>,
 ) -> anyhow::Result<LaneOutcome> {
+    settle_pending_retirements(&ctx).await;
+    enforce_quarantine_overflow(&ctx).await;
     // The quarantine drain has its own quota: it is what the admin panel
     // reports and must not compete with the coverage lanes
     let quota = cycle.quarantine.take(ctx.config.probe.sample_size as usize);
@@ -2051,7 +2146,12 @@ async fn spawn_tunnel_checks(
         let engine_faults = state.engine_faults.clone();
         let test_url = state.test_url.clone();
         let budget = cycle.budget.clone();
-        let step = row.ladder_step;
+        // Only the quarantine revival lane walks the recheck ladder; a
+        // regular T2 failure uses the probe's fail ladder instead.
+        let step = match lane {
+            TunnelLane::Revival => Some(row.ladder_step),
+            TunnelLane::T2 { .. } => None,
+        };
         let id = row.id;
         // The pinned listener of the row's speed lane, when the plan gave
         // it one; the measurement only runs for a tunnel the delay check
@@ -2082,7 +2182,7 @@ async fn spawn_tunnel_checks(
             perform_tunnel_check(
                 &ctx,
                 id,
-                Some(step),
+                step,
                 &test_url,
                 &verdicts,
                 &guard,
@@ -2270,13 +2370,23 @@ async fn perform_tunnel_check(
             TunnelTask::Ran
         }
         DelayOutcome::Refused(error) => {
-            // The engine is healthy and simply has no such proxy: the row
-            // is unverified like an engine fault, but it must not escalate
-            // to the batch abort or arm the backoff, or one unexpressible
-            // row would void the verdicts of every row behind it
+            // The engine is healthy and has no such proxy: the row was
+            // dropped from the generated config or cannot run in this
+            // kernel. That is a deterministic verdict about the row, not
+            // an engine fault: charge it through the lane's own ladder so
+            // a repeated 404 advances the quarantine schedule (or removes
+            // the row at the end of it) instead of pinning it due forever,
+            // and a regular T2 check moves the row toward quarantine instead
+            // of blocking its T1 checks until a T2 success that can never
+            // come. It must still not abort the batch or arm the backoff,
+            // or one unexpressible row would void the verdicts of every row
+            // behind it.
             let reason = format!("meow-rs refused the proxy: {}", sanitize_reason(&error));
-            journal_engine_fault(ctx, id, &reason).await;
-            TunnelTask::Ran
+            match ladder_step {
+                Some(step) => reject_quarantine_record(ctx, id, step, &reason).await,
+                None => journal_and_fail(ctx, id, &reason).await,
+            }
+            TunnelTask::Judged(id)
         }
     }
 }
@@ -3203,10 +3313,11 @@ async fn journal_and_fail(ctx: &Context, id: i64, reason: &str) {
 /// and stamp the row as *unverified*, not as *failed*.
 ///
 /// An outage journals the attempt (as `probe_kind='t2_unverified'`, the
-/// record that un-sticks the recency queue) and stamps last_t2_failed_at
-/// plus the ready -> alive demote, but never charges the fail budget. The
-/// kind is the point: a `t2` row means "the tunnel was judged and
-/// failed", a `t2_unverified` row means "no verdict was possible".
+/// record that un-sticks the recency queue) and demotes ready -> alive,
+/// but never charges the fail budget and does not suppress T1: the row
+/// stays in the T1 rotation while meow-rs is unavailable. The kind is the
+/// point: a `t2` row means "the tunnel was judged and failed", a
+/// `t2_unverified` row means "no verdict was possible".
 async fn journal_engine_fault(ctx: &Context, id: i64, reason: &str) {
     let now = now_ts();
     journal(

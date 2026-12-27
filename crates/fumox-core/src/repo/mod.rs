@@ -446,6 +446,10 @@ mod tests {
             columns.contains(&"last_t2_checked_at"),
             "the proxy row must carry the T2 recency stamp"
         );
+        assert!(
+            columns.contains(&"retire_pending"),
+            "the proxy row must carry the deferred-retirement marker"
+        );
 
         // The speed/trace/egress facts of migration 0022 are on the proxy
         // row
@@ -481,10 +485,10 @@ mod tests {
             "the profile row must carry the geo-unknown flag"
         );
 
-        // Schema version is stamped into meta by db::migrate; 22 is
-        // migration 0022 (the speed/trace/egress columns on `proxies`)
+        // Schema version is stamped into meta by db::migrate; 23 is
+        // migration 0023 (the `retire_pending` marker on `proxies`)
         let version = meta_get(&pool, "schema_version").await.unwrap();
-        assert_eq!(version.as_deref(), Some("22"));
+        assert_eq!(version.as_deref(), Some("23"));
 
         // The fetch-attempt stamp of migration 0015 is on the source row
         let source_columns: Vec<(String,)> =

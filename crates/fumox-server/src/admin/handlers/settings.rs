@@ -849,6 +849,13 @@ static SETTINGS: &[Setting] = &[
         apply: |raw, key, cfg, lang, errors| u32_field(raw, key, cfg, lang, errors),
     },
     Setting {
+        key: "probe.quarantine_overflow_multiple",
+        render: |c, key, raw| {
+            raw.insert(key.into(), c.probe.quarantine_overflow_multiple.to_string());
+        },
+        apply: |raw, key, cfg, lang, errors| u32_field(raw, key, cfg, lang, errors),
+    },
+    Setting {
         key: "probe.allow_private_targets",
         render: |c, key, raw| {
             raw.insert(key.into(), bool_to_raw(c.probe.allow_private_targets));

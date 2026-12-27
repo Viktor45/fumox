@@ -135,6 +135,19 @@ async fn probe_attempt(pool: &DbPool, entry: &ProxyEntry, kind: &str) {
     .unwrap();
 }
 
+/// [`probe_attempt`] for fixtures already identified by row id.
+async fn probe_attempt_by_id(pool: &DbPool, id: i64, kind: &str) {
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
+             VALUES (?, 1, 1, 10, NULL, ?)",
+    )
+    .bind(id)
+    .bind(kind)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn coverage_buckets_partition_the_population() {
     let (_dir, pool) = temp_pool().await;
@@ -845,6 +858,9 @@ async fn disappearance_removes_proxy() {
     )
     .await
     .unwrap();
+    // A strict feed drop retires only a row that already has a T1/T2
+    // attempt behind it.
+    probe_attempt(&pool, &gone, "tcp").await;
 
     let stats = reconcile_source(
         &pool,
@@ -1001,6 +1017,7 @@ async fn drop_gate_still_retires_proxies_that_left_the_feed() {
         ],
     )
     .await;
+    probe_attempt(&pool, &e, "t2").await;
 
     let stats = reconcile_source(
         &pool,
@@ -1197,6 +1214,7 @@ async fn reappearing_removed_proxy_stays_removed() {
     )
     .await
     .unwrap();
+    probe_attempt(&pool, &e, "tcp").await;
     reconcile_source(
         &pool,
         "srcA0000000",
@@ -1322,6 +1340,7 @@ async fn shared_proxy_survives_until_last_source_lets_go() {
             .await
             .unwrap();
     assert_eq!(links.len(), 2);
+    probe_attempt(&pool, &shared, "tcp").await;
 
     let stats = reconcile_source(
         &pool,
@@ -2250,11 +2269,11 @@ async fn reaching_fail_limit_quarantines_with_jittered_second_chance() {
 }
 
 /// An engine outage (meow-rs down) is a fault of the sidecar, not a
-/// verdict about the proxy: it must stamp the outstanding T2 verdict and
-/// demote a `ready` row, but never touch the fail counter and never
-/// quarantine.
+/// verdict about the proxy: it demotes a `ready` row but never charges the
+/// fail budget, never quarantines, and never stamps `last_t2_failed_at`
+/// (that stamp suppresses T1, which must keep running during an outage).
 #[tokio::test]
-async fn engine_outage_stamps_t2_without_charging_the_fail_budget() {
+async fn engine_outage_demotes_ready_without_blocking_t1() {
     let (_dir, pool) = temp_pool().await;
     let id = seed_proxy(&pool, "vless", "outage.example.com").await;
     // Tunnel-verified, one genuine T2 failure already on the counter
@@ -2289,9 +2308,8 @@ async fn engine_outage_stamps_t2_without_charging_the_fail_budget() {
         "a T2 verdict is outstanding, so the ready tier must not survive the outage"
     );
     assert_eq!(
-        row.last_t2_failed_at,
-        Some(30_000),
-        "the outstanding T2 verdict is stamped (T1 stays suppressed)"
+        row.last_t2_failed_at, None,
+        "an engine outage must not suppress the T1 lane"
     );
     assert_eq!(row.quarantined_at, None);
     assert_eq!(row.ladder_at, None, "no second chance is scheduled");
@@ -2405,6 +2423,16 @@ async fn failed_ladder_walks_15m_30m_1h_then_removes() {
     assert_eq!(row.status, "removed");
     assert_eq!(row.removed_at, Some(t));
     assert_eq!(row.ladder_at, None);
+    assert_eq!(
+        row.quarantined_at, None,
+        "the retired row must not keep its quarantine stamp"
+    );
+    let pending: i64 = sqlx::query_scalar("SELECT retire_pending FROM proxies WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
 }
 
 /// The ladder length follows `recheck_delays_secs`: an empty list
@@ -4100,6 +4128,7 @@ async fn mark_source_orphans_removed_retires_every_status_by_default() {
     // only acts on rows with no remaining link
     for id in [ready, alive, unknown, quarantined] {
         link_row(&pool, id, "srcO0000000").await;
+        probe_attempt_by_id(&pool, id, "tcp").await;
     }
 
     // The fixtures carry a live ladder: a retired row must not keep a
@@ -4214,6 +4243,7 @@ async fn mark_source_orphans_removed_protects_listed_statuses() {
     for id in [ready, alive, unknown, already] {
         link_row(&pool, id, "srcO0000001").await;
     }
+    probe_attempt_by_id(&pool, alive, "tcp").await;
     sqlx::query("UPDATE proxies SET removed_at = 1234 WHERE id = ?")
         .bind(already)
         .execute(&pool)
@@ -4299,6 +4329,7 @@ async fn mark_source_orphans_removed_accepts_multiple_protected_statuses() {
     for id in [ready, alive, unknown] {
         link_row(&pool, id, "srcO0000002").await;
     }
+    probe_attempt_by_id(&pool, unknown, "tcp").await;
 
     let sweep = mark_source_orphans_removed(&pool, "srcO0000002", &["ready", "alive"])
         .await
@@ -6355,4 +6386,330 @@ async fn a_full_geo_stamp_refreshes_the_stored_fields() {
     assert_eq!(row.geo_country.as_deref(), Some("DE"));
     assert_eq!(row.geo_city.as_deref(), Some("Frankfurt"));
     assert_eq!(row.geo_asn.as_deref(), Some("AS24940"));
+}
+
+/// The strict feed drop defers the retirement of a never-checked proxy:
+/// the row stays probeable under a pending marker, keeps its link to the
+/// source, is queued for T1, and only moves to `removed` after the first
+/// T1/T2 attempt lands.
+#[tokio::test]
+async fn strict_feed_drop_defers_unchecked_proxy_until_first_check() {
+    let (_dir, pool) = temp_pool().await;
+    make_source(&pool, "srcP0000000").await;
+    let e = vless_entry("deferred", "h1.example.com", 443);
+    reconcile_source(
+        &pool,
+        "srcP0000000",
+        std::slice::from_ref(&e),
+        &[],
+        1000,
+        IngestPolicy::refresh(true, true),
+    )
+    .await
+    .unwrap();
+
+    let stats = reconcile_source(
+        &pool,
+        "srcP0000000",
+        &[],
+        &[],
+        2000,
+        IngestPolicy::refresh(true, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.removed, 0, "an unchecked row must not be retired");
+    assert_eq!(stats.pending, 1, "the row is marked pending instead");
+    assert_eq!(
+        stats.unlinked, 0,
+        "the pending row keeps its stale link so probe lanes reach it"
+    );
+    let row = get_by_fingerprint(&pool, &e.fingerprint())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "unknown");
+    assert_eq!(row.removed_at, None);
+    let pending: i64 = sqlx::query_scalar("SELECT retire_pending FROM proxies WHERE id = ?")
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, 1);
+    assert_eq!(links_for_proxy(&pool, row.id).await.unwrap().len(), 1);
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM probe_requests WHERE proxy_id = ?")
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 1, "the pending row is queued for its first T1");
+
+    assert_eq!(
+        retire_pending_checked(&pool).await.unwrap(),
+        0,
+        "without a T1/T2 result nothing is retired"
+    );
+    probe_attempt(&pool, &e, "tcp").await;
+    assert_eq!(
+        retire_pending_checked(&pool).await.unwrap(),
+        1,
+        "after the first T1 result the pending row retires"
+    );
+    let row = get_by_id(&pool, row.id).await.unwrap().unwrap();
+    assert_eq!(row.status, "removed");
+    assert!(
+        row.removed_at.is_some(),
+        "the retired row stamps removed_at"
+    );
+    let pending: i64 = sqlx::query_scalar("SELECT retire_pending FROM proxies WHERE id = ?")
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
+}
+
+/// A feed that carries the pending proxy again cancels the deferred
+/// retirement: the row keeps its link and returns to the ordinary lane
+/// flow instead of being retired later by the pending sweep.
+#[tokio::test]
+async fn feed_readd_cancels_deferred_retirement() {
+    let (_dir, pool) = temp_pool().await;
+    make_source(&pool, "srcP0000001").await;
+    let e = vless_entry("returns", "h1.example.com", 443);
+    let policy = IngestPolicy::refresh(true, true);
+    reconcile_source(
+        &pool,
+        "srcP0000001",
+        std::slice::from_ref(&e),
+        &[],
+        1000,
+        policy,
+    )
+    .await
+    .unwrap();
+    reconcile_source(&pool, "srcP0000001", &[], &[], 2000, policy)
+        .await
+        .unwrap();
+    let row = get_by_fingerprint(&pool, &e.fingerprint())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "unknown");
+    let pending: i64 = sqlx::query_scalar("SELECT retire_pending FROM proxies WHERE id = ?")
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, 1);
+
+    let stats = reconcile_source(
+        &pool,
+        "srcP0000001",
+        std::slice::from_ref(&e),
+        &[],
+        3000,
+        policy,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.updated, 1);
+    let pending: i64 = sqlx::query_scalar("SELECT retire_pending FROM proxies WHERE id = ?")
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0, "the feed carries the row again");
+    assert_eq!(status_of(&pool, &e).await.status, "unknown");
+    assert_eq!(links_for_proxy(&pool, row.id).await.unwrap().len(), 1);
+    probe_attempt(&pool, &e, "tcp").await;
+    assert_eq!(
+        retire_pending_checked(&pool).await.unwrap(),
+        0,
+        "a readded proxy is not pending any more"
+    );
+    assert_eq!(status_of(&pool, &e).await.status, "unknown");
+}
+
+/// Admin source deletion under the strict policy retires checked
+/// orphans at once and defers the unchecked ones: after the source row
+/// (and its links) are gone, the pending rows remain reachable through
+/// the `retire_pending` flag, T1-probeable schemes are queued, and the
+/// unprobeable ones are listed for the explicit unverified settlement.
+#[tokio::test]
+async fn source_delete_defers_unchecked_orphans_and_keeps_them_probeable() {
+    let (_dir, pool) = temp_pool().await;
+    make_source(&pool, "srcP0000002").await;
+
+    let checked = bulk_test_row(
+        &pool,
+        BulkRow {
+            fingerprint: "del-checked",
+            scheme: "vless",
+            status: "alive",
+            geo_country: None,
+            geo_asn: None,
+        },
+    )
+    .await;
+    let unchecked = bulk_test_row(
+        &pool,
+        BulkRow {
+            fingerprint: "del-unchecked",
+            scheme: "vless",
+            status: "unknown",
+            geo_country: None,
+            geo_asn: None,
+        },
+    )
+    .await;
+    let unprobeable = bulk_test_row(
+        &pool,
+        BulkRow {
+            fingerprint: "del-unprobeable",
+            scheme: "tuic",
+            status: "unknown",
+            geo_country: None,
+            geo_asn: None,
+        },
+    )
+    .await;
+    for id in [checked, unchecked, unprobeable] {
+        link_row(&pool, id, "srcP0000002").await;
+    }
+    probe_attempt_by_id(&pool, checked, "tcp").await;
+
+    let sweep = mark_source_orphans_removed(&pool, "srcP0000002", &[])
+        .await
+        .unwrap();
+    assert_eq!(sweep.retired, 1, "the checked orphan retires immediately");
+    assert_eq!(sweep.pending, 2, "both unchecked orphans wait for a check");
+    assert_eq!(sweep.protected, 0);
+
+    // The admin handler deletes the source row after the sweep; its
+    // links cascade away.
+    sources_repo::delete(&pool, "srcP0000002").await.unwrap();
+    for id in [unchecked, unprobeable] {
+        let links: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM proxy_source_links WHERE proxy_id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(links, 0);
+        let (status, pending): (String, i64) =
+            sqlx::query_as("SELECT status, retire_pending FROM proxies WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "unknown");
+        assert_eq!(pending, 1);
+    }
+    assert_eq!(bulk_status_of(&pool, checked).await.0, "removed");
+
+    // The T1-probeable pending row is in the priority queue; the
+    // unprobeable one is handed to the unverified settlement instead.
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM probe_requests WHERE proxy_id = ?")
+        .bind(unchecked)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 1);
+    assert_eq!(
+        list_pending_unprobeable(&pool).await.unwrap(),
+        vec![unprobeable]
+    );
+
+    // The T1 sample can still reach the pending row without a link.
+    let candidates = select_t1_candidates(&pool, 10, i64::MAX).await.unwrap();
+    assert!(candidates.iter().any(|c| c.id == unchecked));
+
+    // T1 result settles the linkless pending row.
+    probe_attempt_by_id(&pool, unchecked, "tcp").await;
+    // The unprobeable one becomes a t2_unverified attempt (what the
+    // probe's settle step journals) and settles on the same sweep.
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
+         VALUES (?, 1, 0, NULL, 'scheme cannot be checked', 't2_unverified')",
+    )
+    .bind(unprobeable)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retire_pending_checked(&pool).await.unwrap(), 2);
+    assert_eq!(bulk_status_of(&pool, unchecked).await.0, "removed");
+    assert_eq!(bulk_status_of(&pool, unprobeable).await.0, "removed");
+    assert!(list_pending_unprobeable(&pool).await.unwrap().is_empty());
+}
+
+/// The overflow guard helpers: `quarantine_oldest_to_removed` trims the
+/// oldest rows (ordered by `quarantined_at`, then id), a non-positive
+/// limit is a no-op, and the whole-queue drain moves every quarantined
+/// row to `removed` while leaving the other tiers alone.
+#[tokio::test]
+async fn quarantine_overflow_trim_and_drain_helpers() {
+    let (_dir, pool) = temp_pool().await;
+    let mut ids = Vec::new();
+    for (idx, quarantined_at) in [500_i64, 100, 300, 200, 400].into_iter().enumerate() {
+        let id = bulk_test_row(
+            &pool,
+            BulkRow {
+                fingerprint: &format!("overflow-q{idx}"),
+                scheme: "vless",
+                status: "quarantine",
+                geo_country: None,
+                geo_asn: None,
+            },
+        )
+        .await;
+        sqlx::query("UPDATE proxies SET quarantined_at = ?, ladder_at = ? WHERE id = ?")
+            .bind(quarantined_at)
+            .bind(quarantined_at)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        ids.push((id, quarantined_at));
+    }
+    let alive = bulk_test_row(
+        &pool,
+        BulkRow {
+            fingerprint: "overflow-alive",
+            scheme: "vless",
+            status: "alive",
+            geo_country: None,
+            geo_asn: None,
+        },
+    )
+    .await;
+    assert_eq!(count_quarantine(&pool).await.unwrap(), 5);
+
+    assert_eq!(
+        quarantine_oldest_to_removed(&pool, 0).await.unwrap(),
+        0,
+        "a zero limit is a no-op"
+    );
+    assert_eq!(count_quarantine(&pool).await.unwrap(), 5);
+
+    assert_eq!(quarantine_oldest_to_removed(&pool, 2).await.unwrap(), 2);
+    assert_eq!(count_quarantine(&pool).await.unwrap(), 3);
+    for (id, quarantined_at) in &ids {
+        let (status, quarantined_after, ladder_at, removed_at, _, _) =
+            bulk_status_of(&pool, *id).await;
+        if *quarantined_at <= 200 {
+            assert_eq!(status, "removed", "oldest row must be trimmed first");
+            assert!(removed_at.is_some());
+            assert_eq!(quarantined_after, None);
+            assert_eq!(ladder_at, None);
+        } else {
+            assert_eq!(status, "quarantine", "newer rows keep their ladder");
+            assert_eq!(quarantined_after, Some(*quarantined_at));
+        }
+    }
+    assert_eq!(bulk_status_of(&pool, alive).await.0, "alive");
+
+    assert_eq!(quarantine_to_removed(&pool).await.unwrap(), 3);
+    assert_eq!(count_quarantine(&pool).await.unwrap(), 0);
+    assert_eq!(bulk_status_of(&pool, alive).await.0, "alive");
 }

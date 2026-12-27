@@ -8605,6 +8605,17 @@ async fn deleting_a_source_retires_its_orphans_under_the_strict_policy() {
     let unknown = seed_cleanup_proxy(&pool, "fp-s-unknown", "vless", "unknown", None, None).await;
     link_proxy(&pool, ready, &source.id).await;
     link_proxy(&pool, unknown, &source.id).await;
+    // The ready row already carries a probe verdict, so the strict sweep may
+    // retire it; the never-checked unknown row defers its retirement until
+    // its first T1/T2 attempt.
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
+         VALUES (?, 1, 1, 10, NULL, 'tcp')",
+    )
+    .bind(ready)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let app = router(state.clone());
     let cookie = login(&app).await;
@@ -8621,7 +8632,24 @@ async fn deleting_a_source_retires_its_orphans_under_the_strict_policy() {
             .is_none()
     );
     assert_eq!(status_by_fp(&pool, "fp-s-ready").await, "removed");
-    assert_eq!(status_by_fp(&pool, "fp-s-unknown").await, "removed");
+    assert_eq!(status_by_fp(&pool, "fp-s-unknown").await, "unknown");
+    let (pending,): (i64,) =
+        sqlx::query_as("SELECT retire_pending FROM proxies WHERE fingerprint = 'fp-s-unknown'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pending, 1,
+        "the never-checked orphan waits for its first check"
+    );
+    let (queued,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM probe_requests r
+         JOIN proxies p ON p.id = r.proxy_id WHERE p.fingerprint = 'fp-s-unknown'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1, "the pending orphan is queued for T1");
 }
 
 /// M-134: the sweep walks the links of the deleted source only. The
@@ -8641,6 +8669,15 @@ async fn deleting_one_source_leaves_the_orphans_of_another_alone() {
     link_proxy(&pool, theirs, &kept.id).await;
     link_proxy(&pool, both, &deleted.id).await;
     link_proxy(&pool, both, &kept.id).await;
+    // A checked row retires immediately under the strict policy.
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
+         VALUES (?, 1, 1, 10, NULL, 'tcp')",
+    )
+    .bind(mine)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let app = router(state.clone());
     let cookie = login(&app).await;

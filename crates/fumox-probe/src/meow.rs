@@ -63,9 +63,9 @@ pub enum DelayOutcome {
     /// Tunnel established; latency in milliseconds.
     Ok(u64),
     /// meow-rs answered, but the proxy failed the tunnel test (its 503 and
-    /// 504 for a dead or unusably slow proxy). The only outcome that may
-    /// charge the proxy's fail budget, and never a contributor to the
-    /// engine-down abort.
+    /// 504 for a dead or unusably slow proxy). Charges the proxy's fail or
+    /// quarantine ladder together with [`Self::Refused`], and never
+    /// contributes to the engine-down abort.
     ProxyFailed(String),
     /// meow-rs did not judge the proxy: unreachable, a status that is not
     /// a probe verdict, or a body the probe cannot read. A wrong token
@@ -74,9 +74,12 @@ pub enum DelayOutcome {
     ServiceUnavailable(String),
     /// meow-rs is healthy and does not know this proxy: the delay
     /// endpoint answers 404 for a name that never made it into the
-    /// running config. Nothing ran, so there is no verdict — and because
-    /// the engine itself is fine, this must never escalate to a batch
-    /// abort or arm the backoff on behalf of the rows beside it.
+    /// running config. Nothing ran, so the engine itself is fine and the
+    /// refusal must never escalate to a batch abort or arm the backoff on
+    /// behalf of the rows beside it. The caller charges the row as a
+    /// failed check on its lane's ladder: a name the healthy engine
+    /// repeatedly refuses is a deterministic failure of that row, not an
+    /// outage to retry forever.
     Refused(String),
 }
 

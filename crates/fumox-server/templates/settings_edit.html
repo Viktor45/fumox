@@ -455,6 +455,13 @@
         {% match self.error_for("probe.sample_size") %}{% when Some with (msg) %}<div class="error-text" id="err-probe.sample_size" role="alert">{{ msg }}</div>{% when None %}{% endmatch %}
       </div>
       <div class="field">
+        <label for="probe-overflow">{{ self.t("set.quarantine_overflow") }}</label>
+        <input type="number" id="probe-overflow" name="probe.quarantine_overflow_multiple" min="{{ self.range_min("probe.quarantine_overflow_multiple") }}" max="{{ self.range_max("probe.quarantine_overflow_multiple") }}" value="{{ self.raw_value("probe.quarantine_overflow_multiple") }}"{{ self.field_disabled("probe.quarantine_overflow_multiple") }}{{ self.error_attrs("probe.quarantine_overflow_multiple") | safe }}>
+        {% match self.range_text("probe.quarantine_overflow_multiple") %}{% when Some with (r) %}<div class="hint range">{{ self.t("set.range_label") }} <code>{{ r }}</code></div>{% when None %}{% endmatch %}
+        <div class="hint">{{ self.t("set.quarantine_overflow_hint") }}</div>
+        {% match self.error_for("probe.quarantine_overflow_multiple") %}{% when Some with (msg) %}<div class="error-text" id="err-probe.quarantine_overflow_multiple" role="alert">{{ msg }}</div>{% when None %}{% endmatch %}
+      </div>
+      <div class="field">
         <label for="probe-connect">{{ self.t("set.tcp_timeout") }}</label>
         <input type="number" id="probe-connect" name="probe.connect_timeout_secs" min="{{ self.range_min("probe.connect_timeout_secs") }}" max="{{ self.range_max("probe.connect_timeout_secs") }}" value="{{ self.raw_value("probe.connect_timeout_secs") }}"{{ self.field_disabled("probe.connect_timeout_secs") }}{{ self.error_attrs("probe.connect_timeout_secs") | safe }}>
         {% match self.range_text("probe.connect_timeout_secs") %}{% when Some with (r) %}<div class="hint range">{{ self.t("set.range_label") }} <code>{{ r }}</code></div>{% when None %}{% endmatch %}

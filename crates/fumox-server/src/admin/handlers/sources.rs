@@ -1875,6 +1875,13 @@ fn deleted_source_response(
                     "orphaned proxies marked removed"
                 );
             }
+            if sweep.pending > 0 {
+                tracing::info!(
+                    source = %source_id,
+                    pending = sweep.pending,
+                    "unchecked orphaned proxies queued for a first T1/T2 check before removal"
+                );
+            }
             if sweep.protected > 0 {
                 // The rows the sweep left alone on purpose: they have no
                 // source link any more, so no probe lane can reach them

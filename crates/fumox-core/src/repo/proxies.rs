@@ -59,6 +59,11 @@ pub struct ReconciliationStats {
     pub updated: usize,
     pub unlinked: usize,
     pub removed: usize,
+    /// Rows the strict drop policy wanted to retire before their first
+    /// T1/T2 attempt. They stay `unknown`, linked and queued until a check
+    /// exists, then the probe's pending sweep (or the next refresh) retires
+    /// them as `removed`.
+    pub pending: usize,
     /// Ids of the rows inserted by this pass, unsorted (a superset of what
     /// the caller may enqueue for priority probing; consumers must not
     /// rely on order).
@@ -253,8 +258,20 @@ const RETIRE_SET: &str = "status = 'removed',
              quarantined_at = NULL,
              ladder_at = NULL,
              ladder_step = 0,
+             retire_pending = 0,
              removed_at = ?,
              updated_at = ?";
+
+/// Correlated "this row already has a T1 or T2 attempt" predicate. T2 is
+/// both kinds: an unverified attempt still counts in check coverage.
+/// `alias` is a compile-time table alias from this module, never caller text.
+fn checked_predicate(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM probe_results r
+                 WHERE r.proxy_id = {alias}.id
+                   AND r.probe_kind IN ('tcp', 'tls', 't2', 't2_unverified'))"
+    )
+}
 
 /// Upsert all entries of one fetch and reconcile links for the source.
 /// One transaction per pass (that is what makes the link sweep sound);
@@ -299,6 +316,7 @@ pub async fn reconcile_source(
             updated = stats.updated,
             unlinked = stats.unlinked,
             removed = stats.removed,
+            pending = stats.pending,
             "reconcile_source: pass finished"
         ),
         Err(error) if error.is_busy() => tracing::warn!(
@@ -355,9 +373,10 @@ async fn reconcile_source_pass(
     // only without the record
     let keep_alive_linger = policy.keep_alive_linger();
     if !keep_alive_linger {
-        stats.removed = retire_unlinked_proxies(&mut tx, source_id, now).await?;
+        stats.removed = retire_unlinked_proxies(&mut tx, source_id, now, stamp).await?;
+        stats.pending = mark_unchecked_unlinked_pending(&mut tx, source_id, now, stamp).await?;
     }
-    stats.unlinked = delete_stale_links(&mut tx, source_id, now, policy).await?;
+    stats.unlinked = delete_stale_links(&mut tx, source_id, stamp, policy).await?;
 
     tx.commit().await?;
     Ok(stats)
@@ -490,6 +509,9 @@ async fn upsert_entry_chunk(
                                           OR excluded.geo_city IS NOT NULL
                                           OR excluded.geo_asn IS NOT NULL
                                         THEN NULL ELSE proxies.last_geo_attempt_at END,
+            -- The feed carries this proxy again: any deferred retirement
+            -- from an earlier strict drop is cancelled.
+            retire_pending = 0,
             updated_at = excluded.updated_at
          RETURNING id, fingerprint"
     );
@@ -624,6 +646,7 @@ async fn retire_unlinked_proxies(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     source_id: &str,
     now: i64,
+    stamp: i64,
 ) -> crate::Result<usize> {
     let retire_sql = format!(
         "UPDATE proxies
@@ -633,18 +656,96 @@ async fn retire_unlinked_proxies(
                        WHERE l.proxy_id = proxies.id AND l.source_id = ? AND l.seen_at <> ?)
            AND NOT EXISTS (SELECT 1 FROM proxy_source_links l
                            WHERE l.proxy_id = proxies.id
-                             AND NOT (l.source_id = ? AND l.seen_at <> ?))"
+                             AND NOT (l.source_id = ? AND l.seen_at <> ?))
+           AND {}",
+        checked_predicate("proxies")
     );
     Ok(sqlx::query(sqlx::AssertSqlSafe(retire_sql.as_str()))
         .bind(now)
         .bind(now)
         .bind(source_id)
-        .bind(now)
+        .bind(stamp)
         .bind(source_id)
-        .bind(now)
+        .bind(stamp)
         .execute(&mut **tx)
         .await?
         .rows_affected() as usize)
+}
+
+/// A proxy the strict drop policy just lost from its feed, but that has
+/// never had a T1 or T2 attempt: mark it pending, keep its stale link (so
+/// every probe lane still reaches it), and queue a priority check. The
+/// next pass either sees the feed carrying it again (upsert clears the
+/// marker) or retires it once the check exists.
+async fn mark_unchecked_unlinked_pending(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    source_id: &str,
+    now: i64,
+    stamp: i64,
+) -> crate::Result<usize> {
+    let sql = format!(
+        "UPDATE proxies
+         SET retire_pending = 1,
+             updated_at = ?
+         WHERE status != 'removed'
+           AND retire_pending = 0
+           AND EXISTS (SELECT 1 FROM proxy_source_links l
+                       WHERE l.proxy_id = proxies.id AND l.source_id = ? AND l.seen_at <> ?)
+           AND NOT EXISTS (SELECT 1 FROM proxy_source_links l
+                           WHERE l.proxy_id = proxies.id
+                             AND NOT (l.source_id = ? AND l.seen_at <> ?))
+           AND NOT {}",
+        checked_predicate("proxies")
+    );
+    let pending = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(now)
+        .bind(source_id)
+        .bind(stamp)
+        .bind(source_id)
+        .bind(stamp)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected() as usize;
+    enqueue_pending_checks_tx(tx, now).await?;
+    Ok(pending)
+}
+
+/// SQL of the priority-queue insert for pending unchecked rows. Only the
+/// T1-probeable schemes enter it; unknown hysteria2 rows are picked by the
+/// T2 selector through the same `retire_pending` flag.
+fn pending_check_enqueue_sql() -> String {
+    let excluded = vec!["?"; T1_EXCLUDED_SCHEMES.len()].join(", ");
+    format!(
+        "INSERT INTO probe_requests (proxy_id, requested_at)
+         SELECT p.id, ? FROM proxies p
+         WHERE p.retire_pending = 1
+           AND p.status = 'unknown'
+           AND p.scheme NOT IN ({excluded})
+           AND NOT {}
+         ON CONFLICT(proxy_id) DO UPDATE SET requested_at = excluded.requested_at",
+        checked_predicate("p")
+    )
+}
+
+async fn enqueue_pending_checks_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    now: i64,
+) -> crate::Result<u64> {
+    let sql = pending_check_enqueue_sql();
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(now);
+    for scheme in T1_EXCLUDED_SCHEMES {
+        query = query.bind(*scheme);
+    }
+    Ok(query.execute(&mut **tx).await?.rows_affected())
+}
+
+async fn enqueue_pending_checks(pool: &DbPool, now: i64) -> crate::Result<u64> {
+    let sql = pending_check_enqueue_sql();
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(now);
+    for scheme in T1_EXCLUDED_SCHEMES {
+        query = query.bind(*scheme);
+    }
+    Ok(query.execute(pool).await?.rows_affected())
 }
 
 /// Drop the links of this source this fetch no longer saw; the proxies
@@ -661,7 +762,7 @@ async fn retire_unlinked_proxies(
 async fn delete_stale_links(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     source_id: &str,
-    now: i64,
+    stamp: i64,
     policy: crate::ingest::IngestPolicy,
 ) -> crate::Result<usize> {
     let unlinked_sql = if policy.keep_alive_linger() {
@@ -673,11 +774,17 @@ async fn delete_stale_links(
             policy.live_tiers_clause()
         )
     } else {
-        "DELETE FROM proxy_source_links WHERE source_id = ? AND seen_at <> ?".to_string()
+        // Pending rows keep their stale link until the deferred check
+        // happens: without a link no T1/T2 lane could reach them.
+        "DELETE FROM proxy_source_links
+         WHERE source_id = ?
+           AND seen_at <> ?
+           AND proxy_id NOT IN (SELECT id FROM proxies WHERE retire_pending = 1)"
+            .to_string()
     };
     Ok(sqlx::query(sqlx::AssertSqlSafe(unlinked_sql))
         .bind(source_id)
-        .bind(now)
+        .bind(stamp)
         .execute(&mut **tx)
         .await?
         .rows_affected() as usize)
@@ -1817,7 +1924,8 @@ const RESET_SET: &str = "fail_count = 0,
              quarantined_at = NULL,
              ladder_at = NULL,
              ladder_step = 0,
-             last_t2_failed_at = NULL";
+             last_t2_failed_at = NULL,
+             retire_pending = 0";
 
 /// Manual "re-check as new" action from the admin panel: reset the
 /// lifecycle to a pristine `unknown` (fail counter and every quarantine /
@@ -2173,6 +2281,10 @@ pub async fn count_by_status_for_source(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OrphanSweep {
     pub retired: u64,
+    /// Unchecked orphans deferred instead of retired: they stay `unknown`,
+    /// carry `retire_pending = 1` and are queued for a first T1/T2 attempt;
+    /// the probe's pending sweep retires them after that attempt.
+    pub pending: u64,
     /// Rows the sweep left link-less because their status is protected:
     /// the "detached" rows of the admin panel, in no probe lane until the
     /// operator cleans them up (see [`remove_detached`]).
@@ -2212,33 +2324,75 @@ pub async fn mark_source_orphans_removed(
     // The link subquery names the source's own proxies and the NOT EXISTS
     // excludes the source's own link, so a proxy that another source
     // still feeds is not an orphan
-    let mut sql = format!(
-        "UPDATE proxies SET {RETIRE_SET}
-         WHERE status != 'removed'
+    let mut candidate_where = String::from(
+        "WHERE status != 'removed'
            AND id IN (SELECT proxy_id FROM proxy_source_links WHERE source_id = ?)
            AND NOT EXISTS (SELECT 1 FROM proxy_source_links l
-                           WHERE l.proxy_id = proxies.id AND l.source_id != ?)"
+                           WHERE l.proxy_id = proxies.id AND l.source_id != ?)",
     );
     if !protected_statuses.is_empty() {
         let placeholders = vec!["?"; protected_statuses.len()].join(", ");
-        sql.push_str(&format!(" AND status NOT IN ({placeholders})"));
+        candidate_where.push_str(&format!(" AND status NOT IN ({placeholders})"));
     }
     let now = crate::models::now_ts();
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+
+    // Already-checked orphans retire immediately, as before.
+    let retire_sql = format!(
+        "UPDATE proxies SET {RETIRE_SET} {candidate_where} AND {}",
+        checked_predicate("proxies")
+    );
+    let mut retire_query = sqlx::query(sqlx::AssertSqlSafe(retire_sql.as_str()))
         .bind(now)
         .bind(now)
         .bind(source_id)
         .bind(source_id);
     for status in protected_statuses {
-        query = query.bind(*status);
+        retire_query = retire_query.bind(*status);
     }
-    let retired = query.execute(pool).await?.rows_affected();
+    let retired = retire_query.execute(pool).await?.rows_affected();
+
+    // Never-checked orphans stay probeable until their first T1/T2 result:
+    // mark them pending and queue a check. The source's links cascade away
+    // with the delete, so the lanes accept pending rows without a link.
+    let pending_sql = format!(
+        "UPDATE proxies SET retire_pending = 1, updated_at = ? {candidate_where}
+         AND retire_pending = 0
+         AND NOT {}",
+        checked_predicate("proxies")
+    );
+    let mut pending_query = sqlx::query(sqlx::AssertSqlSafe(pending_sql.as_str()))
+        .bind(now)
+        .bind(source_id)
+        .bind(source_id);
+    for status in protected_statuses {
+        pending_query = pending_query.bind(*status);
+    }
+    let newly_pending = pending_query.execute(pool).await?.rows_affected();
+    if newly_pending > 0 {
+        enqueue_pending_checks(pool, now).await?;
+    }
+
+    let pending_count_sql = format!(
+        "SELECT COUNT(*) FROM proxies {candidate_where}
+           AND retire_pending = 1
+           AND NOT {}",
+        checked_predicate("proxies")
+    );
+    let mut pending_count_query =
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(pending_count_sql.as_str()))
+            .bind(source_id)
+            .bind(source_id);
+    for status in protected_statuses {
+        pending_count_query = pending_count_query.bind(*status);
+    }
+    let pending = pending_count_query.fetch_one(pool).await?.max(0) as u64;
 
     // The rows the sweep left behind, counted not hidden: a link-less row
     // is in no probe lane, so the operator has to know that it is there
     let mut protected_sql = String::from(
         "SELECT COUNT(*) FROM proxies
          WHERE status != 'removed'
+           AND retire_pending = 0
            AND id IN (SELECT proxy_id FROM proxy_source_links WHERE source_id = ?)
            AND NOT EXISTS (SELECT 1 FROM proxy_source_links l
                            WHERE l.proxy_id = proxies.id AND l.source_id != ?)",
@@ -2254,7 +2408,55 @@ pub async fn mark_source_orphans_removed(
         count_query = count_query.bind(*status);
     }
     let protected = count_query.fetch_one(pool).await?.max(0) as u64;
-    Ok(OrphanSweep { retired, protected })
+    Ok(OrphanSweep {
+        retired,
+        pending,
+        protected,
+    })
+}
+
+/// Retire pending rows whose first T1/T2 attempt has landed: the strict
+/// drop decision is now backed by a journal row, so the row may enter
+/// `removed` without leaving an unchecked hole in check coverage. Returns
+/// how many rows were retired.
+pub async fn retire_pending_checked(pool: &DbPool) -> crate::Result<u64> {
+    let now = crate::models::now_ts();
+    let sql = format!(
+        "UPDATE proxies SET {RETIRE_SET}
+         WHERE status != 'removed'
+           AND retire_pending = 1
+           AND {}",
+        checked_predicate("proxies")
+    );
+    let retired = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(retired)
+}
+
+/// Pending rows of a scheme neither T1 nor T2 can check (`tuic`/`mieru`):
+/// they cannot earn a probe result, so the probe journals an explicit
+/// unverified attempt for them and lets [`retire_pending_checked`] finish
+/// the retirement instead of leaving them queued forever.
+pub async fn list_pending_unprobeable(pool: &DbPool) -> crate::Result<Vec<i64>> {
+    let schemes = unprobeable_schemes();
+    let placeholders = vec!["?"; schemes.len()].join(", ");
+    let sql = format!(
+        "SELECT p.id FROM proxies p
+         WHERE p.status != 'removed'
+           AND p.retire_pending = 1
+           AND p.scheme IN ({placeholders})
+           AND NOT {}",
+        checked_predicate("p")
+    );
+    let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()));
+    for scheme in &schemes {
+        query = query.bind(*scheme);
+    }
+    Ok(query.fetch_all(pool).await?)
 }
 
 /// Number of proxies without any source link ("detached"): no probe lane
@@ -2356,6 +2558,43 @@ pub async fn quarantine_to_removed(pool: &DbPool) -> crate::Result<u64> {
     .bind(now)
     .execute(pool)
     .await?;
+    Ok(result.rows_affected())
+}
+
+/// Total number of proxies currently in `quarantine` (the overflow guard
+/// compares this against the configured multiplier thresholds).
+pub async fn count_quarantine(pool: &DbPool) -> crate::Result<i64> {
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM proxies WHERE status = 'quarantine'")
+            .fetch_one(pool)
+            .await?;
+    Ok(count)
+}
+
+/// Move the `limit` oldest quarantined proxies into `removed` (overflow
+/// guard, soft threshold): ordered by `quarantined_at` (NULLs first) then
+/// id, leaving the newest rows to finish their recheck ladder. Returns how
+/// many rows were retired.
+pub async fn quarantine_oldest_to_removed(pool: &DbPool, limit: i64) -> crate::Result<u64> {
+    if limit <= 0 {
+        return Ok(0);
+    }
+    let now = crate::models::now_ts();
+    let sql = format!(
+        "UPDATE proxies SET {RETIRE_SET}
+         WHERE id IN (
+             SELECT id FROM proxies
+             WHERE status = 'quarantine'
+             ORDER BY quarantined_at ASC, id ASC
+             LIMIT ?
+         )"
+    );
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(now)
+        .bind(now)
+        .bind(limit)
+        .execute(pool)
+        .await?;
     Ok(result.rows_affected())
 }
 
@@ -2537,7 +2776,10 @@ pub const T1_EXCLUDED_SCHEMES: &[&str] = &["hysteria2", "tuic", "mieru"];
 
 /// The WHERE fragment every T1 lane shares: a fixed status literal of
 /// the caller (never request text), T1-probeable scheme
-/// ([`T1_EXCLUDED_SCHEMES`]) and still linked to a source. The
+/// ([`T1_EXCLUDED_SCHEMES`]) and either a live source link or a pending
+/// retirement marker. The marker keeps a feed-dropped row probeable while
+/// its link is gone (source delete) or stale (strict refresh), so it can
+/// earn the first T1/T2 result that allows retirement. The
 /// excluded-scheme placeholders bind the [`T1_EXCLUDED_SCHEMES`] values,
 /// in order, wherever the fragment sits in the statement. The
 /// T2-suppression guard (`last_t2_failed_at IS NULL`) is deliberately
@@ -2549,7 +2791,8 @@ pub(crate) fn t1_lane_predicate(statuses: &str) -> String {
     format!(
         "{statuses}
            AND p.scheme NOT IN ({excluded})
-           AND EXISTS (SELECT 1 FROM proxy_source_links l WHERE l.proxy_id = p.id)"
+           AND (EXISTS (SELECT 1 FROM proxy_source_links l WHERE l.proxy_id = p.id)
+                OR p.retire_pending = 1)"
     )
 }
 
@@ -2832,7 +3075,8 @@ pub async fn select_t2_candidates(pool: &DbPool, limit: u32) -> crate::Result<Ve
          FROM proxies p
          WHERE (p.status IN ('alive', 'ready') OR (p.status = 'unknown' AND p.scheme = 'hysteria2'))
            AND p.scheme IN ({supported})
-           AND EXISTS (SELECT 1 FROM proxy_source_links l WHERE l.proxy_id = p.id)
+           AND (EXISTS (SELECT 1 FROM proxy_source_links l WHERE l.proxy_id = p.id)
+                OR p.retire_pending = 1)
          ORDER BY p.last_t2_checked_at ASC, p.id ASC
          LIMIT ?",
     );
@@ -3172,16 +3416,15 @@ pub async fn check_failed_batch(
 /// Record a T2 attempt that never happened because the tunnel engine
 /// (meow-rs) was down: a ping, config-reload or mid-batch failure, a
 /// fault of *our* sidecar rather than a verdict about the proxy. It
-/// keeps the two effects a T2 failure legitimately owns, the
-/// `last_t2_failed_at` stamp (a T2 verdict is outstanding, so T1 stays
-/// suppressed until a real T2 runs, [`check_succeeded`] is the only
-/// lifter) and the `ready` → `alive` demote, and deliberately does
-/// **not** touch `fail_count` and never quarantines: the shipped
-/// `[probe] fail_limit` of 3 would otherwise quarantine a fully healthy
-/// proxy after three outage cycles, dropping it out of both T2 selectors
-/// and out of `/export/alive` for a fault it did not cause. The outage
-/// itself is still visible: the probe journals the attempt, backs the
-/// engine off and logs the batch (see the probe's `journal_engine_fault`).
+/// keeps the `ready` → `alive` demote, and deliberately does **not**
+/// touch `fail_count`, `last_checked_at` or `last_t2_failed_at`, and
+/// never quarantines: no T2 check actually ran, so the row must keep
+/// taking T1 checks while the engine is unavailable (a `last_t2_failed_at`
+/// stamp here would suppress T1 until a T2 success that cannot happen
+/// during the outage). The outage itself is still visible: the probe
+/// journals the attempt (the `t2_unverified` kind carries the recency
+/// stamp), backs the engine off and logs the batch (see the probe's
+/// `journal_engine_fault`).
 ///
 /// The status guard is the same one [`check_failed`] uses, a
 /// `quarantine`/`removed` row keeps its own schedule. Returns whether
@@ -3191,13 +3434,9 @@ pub async fn check_engine_unavailable(pool: &DbPool, id: i64, now: i64) -> crate
     let written = sqlx::query(
         "UPDATE proxies SET
              status = CASE WHEN status = 'ready' THEN 'alive' ELSE status END,
-             last_checked_at = ?,
-             last_t2_failed_at = ?,
              updated_at = ?
          WHERE id = ? AND status IN ('unknown', 'alive', 'ready')",
     )
-    .bind(now)
-    .bind(now)
     .bind(now)
     .bind(id)
     .execute(pool)
@@ -3224,15 +3463,10 @@ pub async fn check_engine_unavailable_batch(
         let sql = format!(
             "UPDATE proxies SET
                  status = CASE WHEN status = 'ready' THEN 'alive' ELSE status END,
-                 last_checked_at = ?,
-                 last_t2_failed_at = ?,
                  updated_at = ?
              WHERE id IN ({placeholders}) AND status IN ('unknown', 'alive', 'ready')"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(now)
-            .bind(now)
-            .bind(now);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(now);
         for id in chunk {
             query = query.bind(id);
         }
@@ -3289,8 +3523,10 @@ pub async fn quarantine_check_failed_batch(
                      status = 'removed',
                      last_checked_at = ?,
                      removed_at = ?,
+                     quarantined_at = NULL,
                      ladder_at = NULL,
                      ladder_step = 0,
+                     retire_pending = 0,
                      updated_at = ?
                  WHERE id = ? AND status = 'quarantine'",
             )

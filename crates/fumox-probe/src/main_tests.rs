@@ -221,8 +221,8 @@ async fn t2_engine_failure_at_reload_fails_the_batch() {
         let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
         assert_eq!(row.fail_count, 0, "id {id}");
         assert!(
-            row.last_t2_failed_at.is_some(),
-            "id {id}: the outstanding T2 verdict must be stamped"
+            row.last_t2_failed_at.is_none(),
+            "id {id}: an engine outage must not suppress T1"
         );
         assert_eq!(row.status, "alive", "id {id}");
     }
@@ -294,8 +294,8 @@ async fn an_unwritable_engine_config_fails_the_batch() {
     let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
     assert_eq!(row.fail_count, 0, "the engine fault must not be charged");
     assert!(
-        row.last_t2_failed_at.is_some(),
-        "the outstanding T2 verdict must be stamped"
+        row.last_t2_failed_at.is_none(),
+        "an engine outage must not suppress T1"
     );
     assert!(
         now_ts() < ctx.meow_retry_at.load(Ordering::Relaxed),
@@ -335,9 +335,11 @@ async fn meow_outage_never_quarantines_a_healthy_proxy() {
     });
     // The `alive` row is the one the T1 sample draws
     let alive = seed_proxy(&pool, "vless", "127.0.0.1", tcp_port, "alive").await;
-    // The `ready` row is never drawn by T1; it carries the tier the
-    // outage has to demote
-    let ready = seed_proxy(&pool, "trojan", "127.0.0.1", tcp_port, "ready").await;
+    // The `ready` row is never drawn by T1 on the first cycle; it carries
+    // the tier the outage has to demote, and after the demotion T1 dials
+    // it too (a vless row with no TLS parameter passes over the plain
+    // listener, so the only possible failure would be an engine charge)
+    let ready = seed_proxy(&pool, "vless", "127.0.0.1", tcp_port, "ready").await;
 
     // The shipped fail_limit of 2, and meow-rs on a closed port
     let (_dir, mut config) = test_config_with_dir(2, "127.0.0.1:1");
@@ -387,8 +389,8 @@ async fn meow_outage_never_quarantines_a_healthy_proxy() {
             "cycle {cycle}: no second chance may be scheduled"
         );
         assert!(
-            row.last_t2_failed_at.is_some(),
-            "cycle {cycle}: the outstanding T2 verdict must be stamped"
+            row.last_t2_failed_at.is_none(),
+            "cycle {cycle}: an engine outage must not suppress T1"
         );
         assert_eq!(
             row.status, "alive",
@@ -495,8 +497,8 @@ async fn t2_engine_failure_mid_batch_aborts_the_rest() {
         let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
         assert_eq!(row.fail_count, 0, "id {id}");
         assert!(
-            row.last_t2_failed_at.is_some(),
-            "id {id}: the outstanding T2 verdict must be stamped"
+            row.last_t2_failed_at.is_none(),
+            "id {id}: an engine outage must not suppress T1"
         );
     }
     // With concurrency 1 the split is deterministic: the tasks up to the
@@ -736,9 +738,10 @@ async fn a_run_of_blips_escalates_to_an_engine_fault() {
     }
 }
 
-/// A 404 means the engine has no such proxy: the row is unverified, but
-/// the engine itself is healthy, so no row of the batch is aborted and
-/// the backoff stays off. (Four rows, concurrency 1: the abort threshold
+/// A 404 means the engine has no such proxy: the row is charged as a
+/// failed T2 check (journaled as `t2`, fail_count incremented), but the
+/// engine itself is healthy, so no row of the batch is aborted and the
+/// backoff stays off. (Four rows, concurrency 1: the abort threshold
 /// would have been crossed twice over under the old escalation.)
 #[tokio::test]
 async fn a_refused_proxy_name_never_aborts_the_batch() {
@@ -784,13 +787,29 @@ async fn a_refused_proxy_name_never_aborts_the_batch() {
     );
 
     for id in ids {
-        let error = last_probe_error(&pool, id, Some("t2_unverified")).await;
+        let error = last_probe_error(&pool, id, Some("t2")).await;
         assert!(
             error.contains("meow-rs refused the proxy"),
             "id {id}: {error}"
         );
+        assert_eq!(
+            count_probe_results(&pool, id, Some("t2_unverified"), None).await,
+            0,
+            "id {id}: a refused proxy name is a proxy verdict, not an engine fault"
+        );
         let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
-        assert_eq!(row.fail_count, 0, "id {id}");
+        assert_eq!(
+            row.fail_count, 1,
+            "id {id}: the refused check must be charged"
+        );
+        assert_eq!(
+            row.status, "alive",
+            "id {id}: a failed T2 demotes ready to alive"
+        );
+        assert!(
+            row.last_t2_failed_at.is_some(),
+            "id {id}: the failed T2 verdict must be stamped"
+        );
     }
 }
 
@@ -977,6 +996,7 @@ fn test_config(fail_limit: u32, meow_addr: &str, meow_config: PathBuf) -> AppCon
         probe: fumox_core::config::ProbeConfig {
             cycle_interval_secs: 60,
             sample_size: 50,
+            quarantine_overflow_multiple: 10,
             fail_limit,
             // The tests dial loopback listeners, which the default policy
             // refuses
@@ -1567,8 +1587,8 @@ async fn a_batch_where_every_tunnel_failed_does_not_charge_the_proxies() {
         assert_eq!(row.fail_count, 0, "proxy {id} must not be charged");
         assert_eq!(row.status, "alive", "proxy {id} is demoted, not retired");
         assert!(
-            row.last_t2_failed_at.is_some(),
-            "proxy {id} must be stamped unverified"
+            row.last_t2_failed_at.is_none(),
+            "proxy {id}: an endpoint-suspect withdrawal must not suppress T1"
         );
         // The uncharged verdict has to be visible: a `t2` failure row that
         // never touched the fail budget is indistinguishable from a
@@ -4082,4 +4102,226 @@ async fn the_meow_memory_answer_is_stamped_into_meta() {
         stamped.contains("1234"),
         "the payload must carry the engine's rss_bytes: {stamped}"
     );
+}
+
+/// A 404 refusal of a quarantined proxy is a proxy verdict: the recheck
+/// ladder advances with the configured `recheck_delays_secs`, so the row
+/// is not selected again until its delayed recheck is due, and a run of
+/// refusals ends in removal after the final configured step.
+#[tokio::test]
+async fn a_refused_quarantine_proxy_advances_the_ladder_and_respects_the_delay() {
+    let (_dir, pool) = temp_pool().await;
+    let meow_addr = spawn_mock_meow(|| async {
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"message":"resource not found"})),
+        )
+    })
+    .await;
+    let id = seed_proxy(&pool, "vless", "127.0.0.1", 443, "quarantine").await;
+    sqlx::query(
+        "UPDATE proxies SET quarantined_at = 100, ladder_at = 200, ladder_step = 0 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_dir, mut config) = test_config_with_dir(3, &meow_addr);
+    config.probe.allow_private_targets = true;
+    // The test config ships recheck_delays_secs = [900, 1800, 3600].
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let before = now_ts();
+    run_cycle(ctx.clone()).await.unwrap();
+    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(row.status, "quarantine");
+    assert_eq!(row.ladder_step, 1, "the refused check advances the ladder");
+    assert!(
+        row.ladder_at.unwrap() >= before + 900,
+        "the next check waits the configured 15m delay: {:?}",
+        row.ladder_at
+    );
+    assert_eq!(row.fail_count, 0, "the quarantine ladder owns the row");
+    assert_eq!(
+        count_probe_results(&pool, id, Some("t2_unverified"), None).await,
+        0,
+        "a refusal is a proxy verdict, not an engine fault"
+    );
+    let error = last_probe_error(&pool, id, Some("t2")).await;
+    assert!(error.contains("meow-rs refused the proxy"), "{error}");
+    assert_eq!(
+        count_probe_results(&pool, id, Some("t2"), Some(false)).await,
+        1
+    );
+
+    // A second cycle right away must not re-check the row: it is not due
+    // until the delayed timestamp, so the refused-attempt count stays 1.
+    run_cycle(ctx.clone()).await.unwrap();
+    assert_eq!(
+        count_probe_results(&pool, id, Some("t2"), Some(false)).await,
+        1,
+        "the quarantine row must not be rechecked before its delay elapses"
+    );
+    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(row.ladder_step, 1);
+
+    // Walk the rest of the ladder by making each step due in turn.
+    for (expected_step, delay) in [(2_i64, 1800_i64), (3, 3600)] {
+        sqlx::query("UPDATE proxies SET ladder_at = ? WHERE id = ?")
+            .bind(now_ts() - 1)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let at = now_ts();
+        run_cycle(ctx.clone()).await.unwrap();
+        let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(row.status, "quarantine");
+        assert_eq!(row.ladder_step, expected_step);
+        assert!(
+            row.ladder_at.unwrap() >= at + delay,
+            "step {expected_step} schedules the configured delay {delay}: {:?}",
+            row.ladder_at
+        );
+    }
+    sqlx::query("UPDATE proxies SET ladder_at = ? WHERE id = ?")
+        .bind(now_ts() - 1)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_cycle(ctx).await.unwrap();
+    let row = proxies::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(row.status, "removed", "the final refused recheck removes");
+    assert!(row.removed_at.is_some());
+}
+
+/// The protective overflow guard: over the soft limit the oldest
+/// quarantined rows are forced into `removed` down to the soft limit;
+/// over the hard limit the whole quarantine queue is drained. The limits
+/// are derived from `sample_size * quarantine_overflow_multiple` and twice
+/// that; a multiplier of zero disables the guard.
+#[tokio::test]
+async fn quarantine_overflow_guard_trims_oldest_then_drains_all() {
+    let (_dir, pool) = temp_pool().await;
+    let (_dir, mut config) = test_config_with_dir(3, "127.0.0.1:1");
+    config.probe.sample_size = 2;
+    config.probe.quarantine_overflow_multiple = 2; // soft 4, hard 8
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let mut ids = Vec::new();
+    for idx in 0..5 {
+        let id = seed_proxy(&pool, "vless", "127.0.0.1", 443, "quarantine").await;
+        sqlx::query("UPDATE proxies SET quarantined_at = ?, ladder_at = ? WHERE id = ?")
+            .bind(100 + idx)
+            .bind(1000 + idx)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    enforce_quarantine_overflow(&ctx).await;
+    assert_eq!(proxies::count_quarantine(&pool).await.unwrap(), 4);
+    let row = proxies::get_by_id(&pool, ids[0]).await.unwrap().unwrap();
+    assert_eq!(row.status, "removed", "the oldest row is trimmed first");
+    for id in &ids[1..] {
+        let row = proxies::get_by_id(&pool, *id).await.unwrap().unwrap();
+        assert_eq!(row.status, "quarantine", "newer rows keep their ladder");
+    }
+
+    // Grow past the hard limit (8): 4 + 5 = 9.
+    for idx in 5..10 {
+        let id = seed_proxy(&pool, "vless", "127.0.0.1", 443, "quarantine").await;
+        sqlx::query("UPDATE proxies SET quarantined_at = ?, ladder_at = ? WHERE id = ?")
+            .bind(100 + idx)
+            .bind(1000 + idx)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    assert_eq!(proxies::count_quarantine(&pool).await.unwrap(), 9);
+    enforce_quarantine_overflow(&ctx).await;
+    assert_eq!(
+        proxies::count_quarantine(&pool).await.unwrap(),
+        0,
+        "the hard threshold drains every quarantined row"
+    );
+    for id in ids {
+        assert_eq!(
+            proxies::get_by_id(&pool, id).await.unwrap().unwrap().status,
+            "removed"
+        );
+    }
+
+    // Multiplier 0 disables the guard even with a full quarantine queue.
+    let id = seed_proxy(&pool, "vless", "127.0.0.1", 443, "quarantine").await;
+    let (_disabled_dir, mut disabled) = test_config_with_dir(3, "127.0.0.1:1");
+    disabled.probe.sample_size = 1;
+    disabled.probe.quarantine_overflow_multiple = 0;
+    let disabled_ctx = Arc::new(Context::new(disabled, pool.clone()).await.unwrap());
+    enforce_quarantine_overflow(&disabled_ctx).await;
+    assert_eq!(
+        proxies::get_by_id(&pool, id).await.unwrap().unwrap().status,
+        "quarantine"
+    );
+}
+
+/// The pending-retirement settle step journals an explicit unverified
+/// attempt for a pending row no probe scheme can check and retires every
+/// pending row whose first check has landed.
+#[tokio::test]
+async fn settle_pending_retirements_journals_unprobeable_and_retires_checked() {
+    let (_dir, pool) = temp_pool().await;
+    let (_dir, config) = test_config_with_dir(3, "127.0.0.1:1");
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    let unprobeable = seed_proxy(&pool, "tuic", "127.0.0.1", 443, "unknown").await;
+    sqlx::query("UPDATE proxies SET retire_pending = 1 WHERE id = ?")
+        .bind(unprobeable)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let checked = seed_proxy(&pool, "vless", "127.0.0.1", 443, "unknown").await;
+    sqlx::query("UPDATE proxies SET retire_pending = 1 WHERE id = ?")
+        .bind(checked)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
+         VALUES (?, 1, 1, 10, NULL, 'tcp')",
+    )
+    .bind(checked)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    settle_pending_retirements(&ctx).await;
+
+    let row = proxies::get_by_id(&pool, unprobeable)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "removed");
+    assert!(row.removed_at.is_some());
+    let error = last_probe_error(&pool, unprobeable, Some("t2_unverified")).await;
+    assert!(error.contains("cannot be checked"), "{error}");
+    let row = proxies::get_by_id(&pool, checked).await.unwrap().unwrap();
+    assert_eq!(row.status, "removed");
+    assert!(row.removed_at.is_some());
 }

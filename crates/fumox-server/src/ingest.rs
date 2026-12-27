@@ -1652,18 +1652,19 @@ mod tests {
     }
 
     /// End to end through the ingest path: with the gate on, a proxy that
-    /// left the feed is detached from the source and retired by the same
-    /// pass.
+    /// left the feed before its first check keeps its link as a pending
+    /// retirement, so a probe lane can reach it; the probe settles the
+    /// removal after the first T1/T2 attempt.
     #[tokio::test]
-    async fn a_vanished_proxy_is_detached_and_retired_with_the_gate_on() {
+    async fn a_vanished_proxy_is_kept_pending_with_the_gate_on() {
         let (status, links) = vanished_proxy_after_two_ingests(true).await;
         assert_eq!(
-            links, 0,
-            "the proxy left the feed: its link to the source is gone"
+            links, 1,
+            "the unchecked proxy keeps its link so a probe lane can reach it"
         );
         assert_eq!(
-            status, "removed",
-            "the rules of the source may reach the rows it already stored"
+            status, "unknown",
+            "the unchecked proxy is not retired before its first check"
         );
     }
 
@@ -1712,6 +1713,15 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
+        // The row has a probe verdict, so the strict gate may retire it.
+        sqlx::query(
+            "INSERT INTO probe_results (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
+             VALUES (?, 1, 1, 10, NULL, 'tcp')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE proxy_source_links SET seen_at = seen_at - 5")
             .execute(&pool)
             .await

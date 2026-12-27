@@ -2822,6 +2822,7 @@ mod tests {
                 updated,
                 unlinked: 0,
                 removed,
+                pending: 0,
                 inserted_ids: Vec::new(),
             }
         };

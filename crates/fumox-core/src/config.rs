@@ -407,6 +407,10 @@ impl AppConfig {
         vec![
             ("probe.cycle_interval_secs", self.probe.cycle_interval_secs),
             ("probe.sample_size", u64::from(self.probe.sample_size)),
+            (
+                "probe.quarantine_overflow_multiple",
+                u64::from(self.probe.quarantine_overflow_multiple),
+            ),
             ("probe.fail_limit", u64::from(self.probe.fail_limit)),
             (
                 "probe.connect_timeout_secs",
@@ -1362,9 +1366,17 @@ pub struct ProbeConfig {
     /// Scheduling cycle period; each cycle probes a random sample.
     #[serde(default = "defaults::cycle_interval_secs")]
     pub cycle_interval_secs: u64,
-    /// Random sample size per cycle (spreads load, avoids bursts).
+    /// Random sample size per cycle (spreads loads, avoids bursts).
     #[serde(default = "defaults::sample_size")]
     pub sample_size: u32,
+    /// Protective quarantine overflow multiplier. `0` disables the guard;
+    /// otherwise the soft limit is `sample_size * multiple` quarantined
+    /// rows and the hard limit is twice that. Above the soft limit the
+    /// oldest quarantined rows are forced into `removed` down to the soft
+    /// limit; above the hard limit the whole quarantine queue is drained
+    /// into `removed` in one pass.
+    #[serde(default = "defaults::quarantine_overflow_multiple")]
+    pub quarantine_overflow_multiple: u32,
     /// Consecutive failures before quarantine.
     #[serde(default = "defaults::fail_limit")]
     pub fail_limit: u32,
@@ -1427,6 +1439,7 @@ impl Default for ProbeConfig {
         Self {
             cycle_interval_secs: defaults::cycle_interval_secs(),
             sample_size: defaults::sample_size(),
+            quarantine_overflow_multiple: defaults::quarantine_overflow_multiple(),
             fail_limit: defaults::fail_limit(),
             allow_private_targets: false,
             connect_timeout_secs: defaults::probe_connect_timeout_secs(),
@@ -1440,6 +1453,21 @@ impl Default for ProbeConfig {
             retention_interval_secs: defaults::retention_interval_secs(),
             backlog_target_drain_minutes: defaults::backlog_target_drain_minutes(),
         }
+    }
+}
+
+impl ProbeConfig {
+    /// `(soft_limit, hard_limit)` of the quarantine overflow guard in rows,
+    /// or `None` when `quarantine_overflow_multiple` is 0. The soft limit
+    /// is `sample_size * multiple`, the hard limit twice that.
+    pub fn quarantine_overflow_limits(&self) -> Option<(i64, i64)> {
+        let multiple = u64::from(self.quarantine_overflow_multiple);
+        if multiple == 0 {
+            return None;
+        }
+        let soft = u64::from(self.sample_size).saturating_mul(multiple);
+        let soft = i64::try_from(soft).unwrap_or(i64::MAX);
+        Some((soft, soft.saturating_mul(2)))
     }
 }
 
@@ -1991,6 +2019,9 @@ pub mod bounds {
         ),
         ("probe.cycle_interval_secs", Range::new(1, 24 * 3600)),
         ("probe.sample_size", Range::new(1, 100_000)),
+        // 0 = protective guard disabled; the two thresholds are derived
+        // from this multiplier times sample_size (soft) and twice that (hard)
+        ("probe.quarantine_overflow_multiple", Range::new(0, 1000)),
         ("probe.connect_timeout_secs", Range::new(1, 600)),
         ("probe.tls_timeout_secs", Range::new(1, 600)),
         // Every in-flight check holds its sockets for the connect + TLS
@@ -2215,6 +2246,10 @@ mod defaults {
     }
     pub const fn sample_size() -> u32 {
         50
+    }
+    /// Soft quarantine overflow limit is 10x `sample_size`, hard is 20x.
+    pub const fn quarantine_overflow_multiple() -> u32 {
+        10
     }
     pub const fn refresh_check_limit() -> u32 {
         50
@@ -3791,6 +3826,46 @@ probe_results_days = 7
     /// The concurrency ceiling is the file-descriptor budget, not an
     /// arbitrary number; the range the admin editor advertises is the same
     /// table.
+    /// The quarantine overflow guard derives both thresholds from
+    /// `sample_size`: soft = `sample_size * quarantine_overflow_multiple`,
+    /// hard = twice the soft one; 0 disables the guard and the setting is
+    /// range-checked like every other probe knob.
+    #[test]
+    fn quarantine_overflow_limits_derive_from_sample_size() {
+        let defaults = ProbeConfig::default();
+        assert_eq!(defaults.sample_size, 50);
+        assert_eq!(defaults.quarantine_overflow_multiple, 10);
+        assert_eq!(defaults.quarantine_overflow_limits(), Some((500, 1000)));
+
+        let custom = ProbeConfig {
+            sample_size: 7,
+            quarantine_overflow_multiple: 3,
+            ..ProbeConfig::default()
+        };
+        assert_eq!(custom.quarantine_overflow_limits(), Some((21, 42)));
+
+        let disabled = ProbeConfig {
+            quarantine_overflow_multiple: 0,
+            ..ProbeConfig::default()
+        };
+        assert_eq!(disabled.quarantine_overflow_limits(), None);
+
+        assert_eq!(
+            bounds::range_of("probe.quarantine_overflow_multiple"),
+            Some(bounds::Range::new(0, 1000))
+        );
+        let mut invalid = AppConfig::default();
+        invalid.probe.quarantine_overflow_multiple = 1001;
+        let err = invalid
+            .validate()
+            .expect_err("out-of-range multiplier is refused");
+        assert!(
+            err.to_string()
+                .contains("probe.quarantine_overflow_multiple"),
+            "the error must name the key: {err}"
+        );
+    }
+
     #[test]
     fn the_probe_concurrency_ceiling_is_enforced() {
         assert_eq!(

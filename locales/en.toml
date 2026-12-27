@@ -795,6 +795,8 @@
 "set.range_ladder" = "up to {steps} steps, each 1..={delay} s"
 "set.cycle_period" = "Cycle interval"
 "set.sample_per_cycle" = "Random sample per cycle"
+"set.quarantine_overflow" = "Quarantine overflow guard (× sample)"
+"set.quarantine_overflow_hint" = "0 disables the guard. Above this multiple of sample_size, the oldest quarantined rows are moved to removed down to the soft limit; above twice that multiple, the whole quarantine queue is moved to removed."
 "set.tcp_timeout" = "TCP connect timeout"
 "set.tls_timeout" = "TLS handshake timeout"
 "set.concurrency" = "Concurrent checks"

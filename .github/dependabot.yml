@@ -18,8 +18,8 @@
 #     `docker buildx imagetools inspect docker/dockerfile:1`
 #   - dtolnay/rust-toolchain (ignored below): the pin tracks the `stable`
 #     BRANCH, not a release
-#   - the actionlint and cargo-audit CLI versions in ci.yml: update those
-#     explicit install-command pins manually
+#   - the actionlint and cargo-audit release pins and their checksums in
+#     ci.yml: update those explicit download pins manually
 
 version: 2
 updates:

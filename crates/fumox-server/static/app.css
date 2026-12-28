@@ -317,7 +317,8 @@ a:active { opacity: 0.7; }
 
 .diag-grid { align-items: start; margin-bottom: 16px; }
 .diag-grid > .panel { margin-bottom: 0; }
-.diag-cell-label { display: none; }
+table.data tr.diag-subrow td { color: var(--muted); }
+table.data tr.diag-subrow td:first-child { padding-left: 28px; }
 
 .stat-card { text-align: left; }
 .stat-card .num { font-size: 26px; font-weight: 700; }
@@ -1441,7 +1442,12 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
     white-space: normal;
   }
   table.data.diag-checks td:nth-child(4) { margin-left: auto; }
-  .diag-cell-label { display: inline; margin-right: 4px; color: var(--muted); }
+  table.data.diag-checks td:nth-child(3)::before,
+  table.data.diag-checks td:nth-child(4)::before {
+    content: attr(data-label);
+    margin-right: 4px;
+    color: var(--muted);
+  }
 
   /* The topbar switchers are the only controls left under the target:
      ~25px tall buttons with a 2px gap between them. */

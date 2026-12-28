@@ -17,13 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  quality:
-    uses: ./.github/workflows/ci.yml
-    with:
-      skip_image_builds: true
-
   build:
-    needs: quality
     timeout-minutes: 90
     permissions:
       contents: read
@@ -101,7 +95,7 @@ jobs:
           retention-days: 1
 
   merge:
-    needs: [quality, build]
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

@@ -9939,6 +9939,16 @@ async fn diagnostics_page_and_json_report_seeded_anomalies() {
     let html = body_text(response).await;
     assert!(html.contains("/admin/diagnostics.json"));
     assert!(html.contains("diagnostics.json"));
+    // The checks table must not repeat the column names inside its cells;
+    // mobile cards get them from CSS, never from extra text nodes.
+    assert!(!html.contains("diag-cell-label"), "{html}");
+    assert!(html.contains("data-label=\"Значение\""), "{html}");
+    // The refused t2_unverified row lives in the kind table; the duplicate
+    // total/last-24h block is gone.
+    assert!(html.contains("diag-subrow"), "{html}");
+    assert!(html.contains("из них meow-rs отказал"), "{html}");
+    assert!(!html.contains("Всего t2_unverified"), "{html}");
+    assert!(!html.contains("meow-rs отказал (всего)"), "{html}");
 
     let response = app
         .clone()
@@ -9960,8 +9970,16 @@ async fn diagnostics_page_and_json_report_seeded_anomalies() {
     assert_eq!(report["queue"]["total"], 1);
     assert_eq!(report["queue"]["settled"], 1);
     assert_eq!(report["queue"]["unknown"], 0);
-    assert_eq!(report["probe_results"]["t2_unverified_24h"], 1);
-    assert_eq!(report["probe_results"]["t2_unverified_refused_24h"], 1);
+    let t2_row = report["probe_results"]["by_kind"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "t2_unverified")
+        .expect("t2_unverified row in by_kind");
+    assert_eq!(t2_row["last_24h"], 1);
+    assert_eq!(t2_row["refused"]["total"], 1);
+    assert_eq!(t2_row["refused"]["last_24h"], 1);
+    assert!(report["probe_results"].get("t2_unverified_total").is_none());
     assert_eq!(
         report["probe_results"]["top_t2_unverified_errors_24h"][0]["name"],
         "meow-rs refused the proxy: 404 Not Found"

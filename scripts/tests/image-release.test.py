@@ -109,14 +109,9 @@ class ImageReleaseTest(unittest.TestCase):
         for filename in ("docker.yml", "docker-meow.yml"):
             workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
             jobs = workflow["jobs"]
-            if filename == "docker.yml":
-                self.assertEqual(jobs["quality"]["uses"], "./.github/workflows/ci.yml")
-                self.assertEqual(jobs["build"]["needs"], "quality")
-                self.assertIn("quality", jobs["merge"]["needs"])
-            else:
-                self.assertNotIn("quality", jobs)
-                self.assertNotIn("needs", jobs["build"])
-                self.assertEqual(jobs["merge"]["needs"], "build")
+            self.assertNotIn("quality", jobs)
+            self.assertNotIn("needs", jobs["build"])
+            self.assertEqual(jobs["merge"]["needs"], "build")
             steps = jobs["merge"]["steps"]
             runs = [step.get("run", "") for step in steps]
             candidate = runs.index("bash scripts/image-release.sh candidate")
@@ -160,18 +155,14 @@ class ImageReleaseTest(unittest.TestCase):
         self.assertEqual(set(gate["needs"]), {"check", "msrv", "audit", "images"})
         self.assertEqual(gate["if"], "always()")
         script = gate["steps"][0]["run"]
-        for skip in ("true", "false", ""):
-            expected = "skipped" if skip == "true" else "success"
-            env = dict(os.environ, CHECK="success", MSRV="success", AUDIT="success", IMAGES=expected, SKIP_IMAGES=skip)
-            self.assertEqual(subprocess.run(["bash", "-e", "-c", script], env=env).returncode, 0)
-            for key in ("CHECK", "MSRV", "AUDIT", "IMAGES"):
-                for state in ("failure", "cancelled", "skipped"):
-                    if key == "IMAGES" and state == expected:
-                        continue
-                    result = subprocess.run(["bash", "-e", "-c", script], env=dict(env, **{key: state}))
-                    self.assertNotEqual(result.returncode, 0, (skip, key, state))
+        env = dict(os.environ, CHECK="success", MSRV="success", AUDIT="success", IMAGES="success")
+        self.assertEqual(subprocess.run(["bash", "-e", "-c", script], env=env).returncode, 0)
+        for key in ("CHECK", "MSRV", "AUDIT", "IMAGES"):
+            for state in ("failure", "cancelled", "skipped"):
+                result = subprocess.run(["bash", "-e", "-c", script], env=dict(env, **{key: state}))
+                self.assertNotEqual(result.returncode, 0, (key, state))
         matrix = jobs["images"]["strategy"]["matrix"]
-        self.assertEqual({image["context"] for image in matrix["image"]}, {".", "./docker/meow", "./docker/nginx"})
+        self.assertEqual({image["context"] for image in matrix["image"]}, {"./docker/meow", "./docker/nginx"})
         self.assertEqual({target["platform"] for target in matrix["target"]}, {"linux/amd64", "linux/arm64"})
         build = jobs["images"]["steps"][-1]
         self.assertIs(build["with"]["push"], False)

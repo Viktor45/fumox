@@ -44,11 +44,11 @@
 # cargo-chef ship for both
 
 ARG BUILD_CACHE=layers
-ARG CARGO_CHEF_VERSION=v0.1.78
+ARG CARGO_CHEF_VERSION=v0.1.79
 # The rust base is NOT an ARG: Dependabot's docker parser reads only literal
 # FROM lines, never ${...}; the pin lives in the chef stage's FROM below
 
-FROM rust:1.100-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS chef
+FROM rust:1.100-alpine3.25@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS chef
 # Alpine base: the Rust toolchain in it is a native musl build, so the
 # binaries are statically linked and the runtime stage needs no C library.
 # gcc and musl-dev ship in the base, so sqlx's `sqlite` feature compiles the
@@ -69,7 +69,7 @@ FROM rust:1.100-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4
 # CI job installs exactly that version and is only meaningful while testing
 # a toolchain older than stable), while the image carries the newest stable
 # series. The dependency floor is 1.94.0 (sqlx 0.9.1), so 1.98 leaves
-# headroom for `cargo update`. `alpine3.24` matches the runtime base
+# headroom for `cargo update`. `alpine3.25` matches the runtime base
 # explicitly instead of whatever the floating `alpine` tag aliases to
 # Validate BUILD_CACHE before the apk and cargo-chef work: otherwise a typo
 # in FUMOX_BUILD_CACHE (.env) surfaces much later as BuildKit's "unknown
@@ -104,9 +104,9 @@ ARG CARGO_CHEF_VERSION
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
         amd64) triple=x86_64-unknown-linux-musl \
-               checksum=aca691abfbfbbe00d482e0ed2249eec3091b65e96a0ce92947fb5b254d48b16d ;; \
+               checksum=691dab93f98ca8d9008a2fa2968cb66fc536ccd62e3654ab798c147f7e0625f5 ;; \
         arm64) triple=aarch64-unknown-linux-musl \
-               checksum=cd59b90fce5fa84c4189648fec33404ec5491791eebdb812df5e7fca8336408d ;; \
+               checksum=88e7cc098891895068489621dd2fb70612f4d1576fe20d8e97b9dc5932dfca17 ;; \
         *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     curl --proto '=https' --tlsv1.2 -fsSL \

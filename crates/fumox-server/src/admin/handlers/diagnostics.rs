@@ -53,12 +53,22 @@ pub struct NamedCount {
     pub count: i64,
 }
 
+/// Subset of a probe kind that failed with a specific refusal class. Only
+/// `t2_unverified` carries it, so JSON omits the field for other kinds.
+#[derive(Debug, Clone, Serialize)]
+pub struct RefusedCounts {
+    pub total: i64,
+    pub last_24h: i64,
+}
+
 /// Probe journal counts split into the all-time total and the last 24 h.
 #[derive(Debug, Clone, Serialize)]
 pub struct KindDiagnostic {
     pub kind: String,
     pub total: i64,
     pub last_24h: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<RefusedCounts>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,10 +115,6 @@ pub struct QueueDiagnostics {
 pub struct ProbeResultDiagnostics {
     pub total: i64,
     pub by_kind: Vec<KindDiagnostic>,
-    pub t2_unverified_total: i64,
-    pub t2_unverified_24h: i64,
-    pub t2_unverified_refused_total: i64,
-    pub t2_unverified_refused_24h: i64,
     pub top_t2_unverified_errors_24h: Vec<NamedCount>,
 }
 
@@ -296,34 +302,34 @@ async fn build_report(state: &AdminState, now: i64) -> fumox_core::Result<Diagno
         kind_map.entry(kind).or_default().1 = count;
     }
     let probe_total = kind_map.values().map(|(total, _)| *total).sum::<i64>();
-    let mut by_kind: Vec<KindDiagnostic> = kind_map
-        .into_iter()
-        .map(|(kind, (total, last_24h))| KindDiagnostic {
-            kind,
-            total,
-            last_24h,
-        })
-        .collect();
-    by_kind.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.kind.cmp(&b.kind)));
-
-    let (
-        t2_unverified_total,
-        t2_unverified_24h,
-        t2_unverified_refused_total,
-        t2_unverified_refused_24h,
-    ): (i64, i64, i64, i64) = sqlx::query_as(
+    let (t2_unverified_refused_total, t2_unverified_refused_24h): (i64, i64) = sqlx::query_as(
         "SELECT
-             COUNT(*),
-             COALESCE(SUM(checked_at >= ?), 0),
-             COALESCE(SUM(error LIKE 'meow-rs refused the proxy:%'), 0),
-             COALESCE(SUM(checked_at >= ? AND error LIKE 'meow-rs refused the proxy:%'), 0)
-         FROM probe_results WHERE probe_kind = ?",
+                 COALESCE(SUM(error LIKE 'meow-rs refused the proxy:%'), 0),
+                 COALESCE(SUM(checked_at >= ? AND error LIKE 'meow-rs refused the proxy:%'), 0)
+             FROM probe_results WHERE probe_kind = ?",
     )
-    .bind(day_ago)
     .bind(day_ago)
     .bind(probe_repo::T2_UNVERIFIED_KIND)
     .fetch_one(pool)
     .await?;
+    let mut by_kind: Vec<KindDiagnostic> = kind_map
+        .into_iter()
+        .map(|(kind, (total, last_24h))| {
+            let refused =
+                (kind.as_str() == probe_repo::T2_UNVERIFIED_KIND).then_some(RefusedCounts {
+                    total: t2_unverified_refused_total,
+                    last_24h: t2_unverified_refused_24h,
+                });
+            KindDiagnostic {
+                kind,
+                total,
+                last_24h,
+                refused,
+            }
+        })
+        .collect();
+    by_kind.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.kind.cmp(&b.kind)));
+
     let top_t2_unverified_errors_24h: Vec<NamedCount> = sqlx::query_as::<_, (String, i64)>(
         "SELECT error, COUNT(*) FROM probe_results
          WHERE probe_kind = ? AND checked_at >= ? AND error IS NOT NULL
@@ -498,10 +504,6 @@ async fn build_report(state: &AdminState, now: i64) -> fumox_core::Result<Diagno
         probe_results: ProbeResultDiagnostics {
             total: probe_total,
             by_kind,
-            t2_unverified_total,
-            t2_unverified_24h,
-            t2_unverified_refused_total,
-            t2_unverified_refused_24h,
             top_t2_unverified_errors_24h,
         },
         database: DatabaseDiagnostics {

@@ -5,11 +5,6 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      skip_image_builds:
-        type: boolean
-        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -38,7 +33,14 @@ jobs:
         run: |
           yamllint -d relaxed .github/workflows .github/dependabot.yml .github/ISSUE_TEMPLATE/config.yml
           check-jsonschema --schemafile https://json.schemastore.org/dependabot-2.0.json .github/dependabot.yml
-          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes= .github/workflows/*.yml
+          # Prebuilt binary instead of compiling actionlint with `go run`.
+          archive="actionlint_1.7.12_linux_amd64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "/tmp/${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/${archive}"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/${archive}" -C /tmp actionlint
+          /tmp/actionlint -shellcheck= -pyflakes= .github/workflows/*.yml
+          rm -f "/tmp/${archive}" /tmp/actionlint
           fm="$(mktemp -d)"
           for md in .github/ISSUE_TEMPLATE/*.md; do
             awk 'NR==1 && $0=="---" {next} $0=="---" {exit} {print}' "$md" >"$fm/$(basename "$md").yaml"
@@ -46,10 +48,7 @@ jobs:
           yamllint -d relaxed "$fm"/*.yaml
           rm -rf "$fm"
 
-      - name: Install the SQLite CLI
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends sqlite3
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -60,11 +59,6 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
-  # disabled
-  #      - name: Script tests
-  #        run: |
-  #          for test in scripts/tests/*.test.sh; do bash "$test"; done
-  #          for test in scripts/tests/*.test.py; do python3 "$test"; done
 
   msrv:
     runs-on: ubuntu-24.04
@@ -75,7 +69,7 @@ jobs:
         id: rust
         run: |
           python3 -c 'import tomllib; print("version=" + tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])' >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ steps.rust.outputs.version }}
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -88,25 +82,29 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: cargo-audit
       - name: Audit dependencies
         run: |
-          cargo install cargo-audit --locked --version 0.22.2
-          cargo audit
+          # Prebuilt cargo-audit: no Rust toolchain/cache setup and no
+          # `cargo install` rebuild on every run.
+          version=0.23.0
+          archive="cargo-audit-x86_64-unknown-linux-gnu-v${version}.tgz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "/tmp/${archive}" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${version}/${archive}"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  /tmp/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/${archive}" -C /tmp
+          install -m 0755 "/tmp/cargo-audit-x86_64-unknown-linux-gnu-v${version}/cargo-audit" "$RUNNER_TEMP/cargo-audit"
+          "$RUNNER_TEMP/cargo-audit" audit
 
   images:
-    if: ${{ !inputs.skip_image_builds }}
     runs-on: ${{ matrix.target.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         image:
-          - name: fumox
-            context: .
+          # The heavy multi-arch fumox image is built on tags/manual
+          # dispatch by docker.yml; building it on every PR/main push was
+          # ~10 min of release compile duplicating the release pipeline.
           - name: nginx
             context: ./docker/nginx
           - name: meow
@@ -141,13 +139,8 @@ jobs:
           MSRV: ${{ needs.msrv.result }}
           AUDIT: ${{ needs.audit.result }}
           IMAGES: ${{ needs.images.result }}
-          SKIP_IMAGES: ${{ inputs.skip_image_builds }}
         run: |
           test "$CHECK" = success
           test "$MSRV" = success
           test "$AUDIT" = success
-          if [ "$SKIP_IMAGES" = true ]; then
-            test "$IMAGES" = skipped
-          else
-            test "$IMAGES" = success
-          fi
+          test "$IMAGES" = success

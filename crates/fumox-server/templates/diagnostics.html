@@ -30,11 +30,10 @@
         <tr>
           <td><span class="badge {{ self.level_badge_class(check.status) }}">{{ self.level_label(check.status) }}</span></td>
           <td>{{ self.check_label(check.id) }}</td>
-          <td class="num"><span class="diag-cell-label">{{ self.t("diag.value") }}</span>{{ check.value }}</td>
-          <td class="num">
-            <span class="diag-cell-label">{{ self.t("diag.limit") }}</span>{% match check.limit %}
-              {% when Some with (limit) %}{{ limit }}
-              {% when None %}-{% endmatch %}
+          <td class="num" data-label="{{ self.t("diag.value") }}">{{ check.value }}</td>
+          <td class="num" data-label="{{ self.t("diag.limit") }}">{% match check.limit %}
+            {% when Some with (limit) %}{{ limit }}
+            {% when None %}-{% endmatch %}
           </td>
         </tr>
         {% endfor %}
@@ -207,6 +206,14 @@
           <td class="num">{{ row.total }}</td>
           <td class="num">{{ row.last_24h }}</td>
         </tr>
+        {% match row.refused %}
+          {% when Some with (refused) %}
+        <tr class="diag-subrow">
+          <td>{{ self.t("diag.t2_unverified_refused") }}</td>
+          <td class="num">{{ refused.total }}</td>
+          <td class="num">{{ refused.last_24h }}</td>
+        </tr>
+          {% when None %}{% endmatch %}
         {% endfor %}
         <tr>
           <th>{{ self.t("common.total") }}</th>
@@ -216,27 +223,6 @@
       </tbody>
     </table>
   </div>
-  <h3>{{ self.t("diag.t2_unverified_title") }}</h3>
-  <table class="kv">
-    <tbody>
-      <tr>
-        <th>{{ self.t("diag.t2_unverified_total") }}</th>
-        <td>{{ report.probe_results.t2_unverified_total }}</td>
-      </tr>
-      <tr>
-        <th>{{ self.t("diag.t2_unverified_24h") }}</th>
-        <td>{{ report.probe_results.t2_unverified_24h }}</td>
-      </tr>
-      <tr>
-        <th>{{ self.t("diag.t2_unverified_refused_total") }}</th>
-        <td>{{ report.probe_results.t2_unverified_refused_total }}</td>
-      </tr>
-      <tr>
-        <th>{{ self.t("diag.t2_unverified_refused_24h") }}</th>
-        <td>{{ report.probe_results.t2_unverified_refused_24h }}</td>
-      </tr>
-    </tbody>
-  </table>
   {% if !report.probe_results.top_t2_unverified_errors_24h.is_empty() %}
   <h3>{{ self.t("diag.t2_unverified_top_errors") }}</h3>
   <div class="table-scroll">

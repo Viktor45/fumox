@@ -1,7 +1,7 @@
 # Manifest-aware GHCR retention for the Fumox container images
 # The build workflow pushes per-arch images BY DIGEST (untagged) and a merge
 # job stitches them, plus the provenance attestation manifests, into one
-# multi-arch index tagged `latest`, semver (`0.2.0`, `0.2`), `main` and a
+# multi-arch index tagged `latest`, semver (`0.3.0`, `0.3`), `main` and a
 # transient `sha-<shortsha>`; the per-arch children have NO tags of their
 # own, every live tag references them
 # A naive "delete anything not latest / untagged" cleanup breaks the merged

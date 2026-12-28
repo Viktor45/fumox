@@ -153,12 +153,12 @@ max_retries = 2
 # Exponential backoff base
 retry_base_backoff_ms = 500
 # Строка без диапазона: любой User-Agent, который не запрещён целевым сервером.
-# Встроенный дефолт генерируется из версии бинарника (сейчас fumox/0.2.0):
+# Встроенный дефолт генерируется из версии бинарника (сейчас fumox/0.3.0):
 # удалите строку, подставится актуальная версия при сборке. headers
 # конкретного источника важнее этого значения.
 # The built-in default is derived from the binary version: remove the line
 # to inherit it at compile time. Per-source headers win
-user_agent = "fumox/0.2.0"
+user_agent = "fumox/0.3.0"
 # Диапазон: any | ipv4 | ipv6, других значений парсер не принимает.
 # Семейство IP-протоколов по умолчанию для загрузки источников.
 # Источник без своего ip_family наследует это значение. any, dual-stack:
@@ -522,12 +522,12 @@ heartbeat_interval_secs = 30
 # Range: 0..=8760 hours (form). A quarantined proxy's second chance: rechecked
 # at a random moment of the [min, min + spread) window after quarantine
 # (UTC, the moment is fixed in the database when quarantined)
-second_chance_min_hours = 2
+second_chance_min_hours = 1
 # Диапазон: 0..=8760 часов (форма). 0 = повторная проверка ровно в min, без
 # разброса, все прокси приходят одним залпом.
 # Range: 0..=8760 hours (form). 0 = recheck exactly at min with no spread,
 # so every proxy comes back in one burst
-second_chance_spread_hours = 1
+second_chance_spread_hours = 0
 # Диапазон: до 16 ступеней, каждая 1..=2592000 секунд (30 дней). Больше
 # этого: ошибка загрузки конфига, а не молчаливое усечение. Пустой массив допустим.
 # Лестница повторных проверок карантина: задержки в секундах
@@ -678,7 +678,7 @@ ipv6 = false
 # Ротация истории (ежедневная задача в probe).
 # Range: 1..=3650 days (form); below 1 is not accepted, 0 days would mean
 # keeping no rows at all. History rotation (a daily task in the probe daemon)
-probe_results_days = 7
+probe_results_days = 5
 # Диапазон тот же, что у probe_results_days выше.
 # Сколько дней хранить журнал загрузки источников.
 # Same range as probe_results_days. Days of source-fetch log to keep

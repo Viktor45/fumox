@@ -372,7 +372,7 @@ systemctl --user restart fumox-worker-pod.service  # вариант B: тот ж
 pull и рестарта:
 
 ```sh
-podman pull ghcr.io/viktor45/fumox:0.2.0
+podman pull ghcr.io/viktor45/fumox:0.3.0
 systemctl --user restart fumox-pod.service
 ```
 

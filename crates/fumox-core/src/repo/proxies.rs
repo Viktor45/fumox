@@ -3278,10 +3278,10 @@ pub async fn speed_succeeded(
 /// `now` is Unix time in seconds ([`crate::models::now_ts()`]). Increments
 /// `fail_count`; when the consecutive-failure limit is reached the proxy
 /// moves to `quarantine` and its second chance is scheduled at
-/// `quarantined_at + min + U(0..spread)`, the `[12h, 16h)` window of the
-/// shipped defaults (`[probe] fail_limit` = 3, `[probe]
-/// second_chance_min_hours` = 12, `[probe] second_chance_spread_hours` =
-/// 4). The jitter is drawn here, in the core, so the moment is fixed in
+/// `quarantined_at + min + U(0..spread)`, the `[1h, 1h)` (exactly 1 h)
+/// window of the built-in defaults (`[probe] fail_limit` = 3, `[probe]
+/// second_chance_min_hours` = 1, `[probe] second_chance_spread_hours` =
+/// 0). The jitter is drawn here, in the core, so the moment is fixed in
 /// the DB and survives daemon restarts. A `ready` row that fails (below
 /// the limit) is demoted to `alive`: the tunnel-verified tier only lasts
 /// while the latest T2 outcome is a success.

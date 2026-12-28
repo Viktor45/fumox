@@ -1404,8 +1404,9 @@ pub struct ProbeConfig {
     /// Lower bound of the second-chance window: `quarantined_at + N hours`.
     #[serde(default = "defaults::second_chance_min_hours")]
     pub second_chance_min_hours: u64,
-    /// Width of the uniform jitter added on top of the minimum, giving the
-    /// `[12h, 16h)` window by default.
+    /// Width of the uniform jitter added on top of the minimum. The
+    /// built-in default is one hour with zero spread, so a quarantined
+    /// proxy gets its second chance exactly one hour after quarantine.
     #[serde(default = "defaults::second_chance_spread_hours")]
     pub second_chance_spread_hours: u64,
     /// Quarantine recheck ladder: delays in seconds between
@@ -2274,10 +2275,10 @@ mod defaults {
         30
     }
     pub const fn second_chance_min_hours() -> u64 {
-        12
+        1
     }
     pub const fn second_chance_spread_hours() -> u64 {
-        4
+        0
     }
     pub const fn retention_interval_secs() -> u64 {
         86400
@@ -2386,7 +2387,7 @@ mod defaults {
         10
     }
     pub const fn probe_results_days() -> u32 {
-        14
+        5
     }
     pub const fn fetch_log_days() -> u32 {
         30
@@ -2450,7 +2451,7 @@ mod tests {
         let cfg = load_config(None).expect("defaults must load");
         assert_eq!(cfg.admin.bind.to_string(), "127.0.0.1:8081");
         assert_eq!(cfg.database.busy_timeout_ms, 30000);
-        assert_eq!(cfg.retention.probe_results_days, 14);
+        assert_eq!(cfg.retention.probe_results_days, 5);
         assert_eq!(cfg.retention.fetch_log_days, 30);
         assert_eq!(cfg.log.server, LogLevel::Info);
         assert_eq!(cfg.log.probe, LogLevel::Info);
@@ -2607,7 +2608,7 @@ mod tests {
         // SAFETY: see above
         unsafe { std::env::set_var(CONFIG_PATH_ENV, "   ") };
         let cfg = load_config(None).expect("empty pointer behaves as unset");
-        assert_eq!(cfg.retention.probe_results_days, 14);
+        assert_eq!(cfg.retention.probe_results_days, 5);
 
         // SAFETY: see above
         unsafe {

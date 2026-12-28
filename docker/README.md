@@ -374,7 +374,7 @@ systemctl --user restart fumox-worker-pod.service  # variant B: the same unit
 With units that name GHCR directly (no retagging), pull and restart:
 
 ```sh
-podman pull ghcr.io/viktor45/fumox:0.2.0
+podman pull ghcr.io/viktor45/fumox:0.3.0
 systemctl --user restart fumox-pod.service
 ```
 

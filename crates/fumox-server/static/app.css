@@ -210,6 +210,7 @@ a:active { opacity: 0.7; }
 }
 .topbar .brand { font-weight: 700; font-size: 17px; color: var(--topbar-brand); white-space: nowrap; }
 .topbar nav { display: flex; gap: 4px; }
+.mobile-menu { display: none; }
 .topbar nav a {
   color: var(--topbar-link);
   padding: 6px 12px;
@@ -312,6 +313,11 @@ a:active { opacity: 0.7; }
 }
 .panel h2 { margin: 0 0 12px; font-size: 16px; }
 .panel h3 { margin: 0 0 10px; font-size: 14px; color: var(--muted); }
+.panel > h3:not(:first-child) { margin-top: 16px; }
+
+.diag-grid { align-items: start; margin-bottom: 16px; }
+.diag-grid > .panel { margin-bottom: 0; }
+.diag-cell-label { display: none; }
 
 .stat-card { text-align: left; }
 .stat-card .num { font-size: 26px; font-weight: 700; }
@@ -643,6 +649,7 @@ input.tab-input {
        .btn.primary, .btn.danger,
        .toast-close,
        .topbar nav a,
+       .mobile-menu > summary,
        .lang-switch button, .lang-switch.login-lang a,
        .pagination a, .pagination span.page):focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -1183,15 +1190,12 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
 }
 
 /* topbar wrap (tablets and small laptops) */
-/* The single-row topbar fits only above ~1300px: eight nav items, the
-   switchers and the SSE status chip. The chip is what moved the
-   threshold, it adds 56px plus a 24px gap and the row was already
-   within 7px of overflowing at 1265px without it. Below the threshold
-   it wraps into two rows: brand + chip + switchers + logout, then the
-   nav as a horizontally scrollable strip (no burger menu, no
-   JavaScript needed). Without this the squeezed row lets
-   `overflow-wrap: anywhere` break the labels mid-word. */
-@media (max-width: 1300px) {
+/* The single-row topbar fits only above ~1420px: nine nav items, the
+   switchers and the SSE status chip. Below that it wraps into two rows:
+   brand + chip + switchers + logout, then the nav row. Without this the
+   squeezed row lets `overflow-wrap: anywhere` break labels mid-word or
+   pushes the page sideways. */
+@media (max-width: 1420px) {
   .topbar {
     flex-wrap: wrap;
     height: auto;
@@ -1222,10 +1226,76 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
     align-items: center;
     min-height: 44px;
   }
-  /* Below 1300px the topbar wraps to two rows (~110px): the 64px base
+  /* Below 1420px the topbar wraps to two rows (~110px): the 64px base
      scroll-margin drops anchors and validation focus behind the header. */
   :root {
     --scroll-offset: 120px;
+  }
+}
+
+/* Below 960px the full nav no longer fits one row without hidden
+   sideways scrolling: it moves into a labelled disclosure menu that
+   overlays the page, so every destination stays one tap away. */
+@media (max-width: 960px) {
+  .topbar { position: relative; }
+  .topbar .primary-nav { display: none; }
+  .topbar .mobile-menu { display: block; }
+  .topbar .mobile-menu > summary {
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 44px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    color: var(--topbar-link);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .topbar .mobile-menu > summary::-webkit-details-marker { display: none; }
+  .topbar .mobile-menu > summary::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(45deg) translateY(-1px);
+  }
+  .topbar .mobile-menu[open] > summary::after {
+    transform: rotate(225deg) translateY(-1px);
+  }
+  .topbar .mobile-menu > summary:hover { background: var(--topbar-hover); }
+  .topbar .mobile-menu > summary:active,
+  .topbar .mobile-menu[open] > summary {
+    background: var(--topbar-active);
+    color: var(--topbar-brand);
+  }
+  .topbar .mobile-menu:not([open]) > nav { display: none; }
+  .topbar .mobile-menu[open] > nav {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    z-index: 45;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    margin: 0;
+    padding: 8px 12px 12px;
+    flex-basis: auto;
+    overflow-x: visible;
+    background: var(--topbar-bg);
+    border-top: 1px solid var(--topbar-hover);
+    box-shadow: var(--shadow);
+  }
+  .topbar .mobile-menu > nav a {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 6px 12px;
+    border-radius: 6px;
   }
 }
 
@@ -1275,6 +1345,7 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
   /* Comfortable touch targets (44px) for small controls. */
   .btn, .btn.primary, .btn.danger { min-height: 44px; padding-top: 9px; padding-bottom: 9px; }
   .btn.small { padding: 8px 12px; min-height: 44px; }
+  .lang-switch a, .lang-switch button { min-width: 44px; }
   .check-row { min-height: 44px; }
   .check-row input { width: 18px; height: 18px; }
   /* The row height alone is not the target: only the input and its
@@ -1340,6 +1411,37 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
   /* The rule-row captions describe side-by-side columns; stacked rows
      have no columns to describe. */
   .ped-row-head { display: none; }
+
+  /* Check cards on phones: the badge and description share the first
+     line, the value and limit sit below with their labels, so the long
+     situation text is never squeezed into a 90px column. */
+  table.data.diag-checks { border: 0; box-shadow: none; background: transparent; }
+  table.data.diag-checks thead { display: none; }
+  table.data.diag-checks, table.data.diag-checks tbody { display: block; }
+  table.data.diag-checks tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+  }
+  table.data.diag-checks tr:last-child { margin-bottom: 0; }
+  table.data.diag-checks tr:hover td { background: transparent; }
+  table.data.diag-checks td { display: block; border: 0; padding: 0; width: auto; }
+  table.data.diag-checks td:nth-child(1) { order: 1; white-space: nowrap; }
+  table.data.diag-checks td:nth-child(2) { order: 2; flex: 1 1 60%; min-width: 0; }
+  table.data.diag-checks td:nth-child(3),
+  table.data.diag-checks td:nth-child(4) {
+    order: 3;
+    font-size: 13px;
+    white-space: normal;
+  }
+  table.data.diag-checks td:nth-child(4) { margin-left: auto; }
+  .diag-cell-label { display: inline; margin-right: 4px; color: var(--muted); }
 
   /* The topbar switchers are the only controls left under the target:
      ~25px tall buttons with a 2px gap between them. */
@@ -1473,6 +1575,7 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
     display: inline-flex;
     align-items: center;
     min-height: 44px;
+    min-width: 44px;
   }
 }
 

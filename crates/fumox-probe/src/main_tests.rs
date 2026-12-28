@@ -13,6 +13,57 @@ fn zero_retention_window_is_clamped_to_one_day() {
     assert_eq!(retention::cutoff(100_000, 7), 100_000 - 7 * 86_400);
 }
 
+/// Every cycle drops a bounded batch of `probe_requests` whose proxy has
+/// already left `unknown` while keeping the queue entries that still have
+/// to be checked.
+#[tokio::test]
+async fn run_cycle_drops_settled_probe_requests_and_keeps_unknown_ones() {
+    let (_dir, pool) = temp_pool().await;
+    let settled = seed_proxy(&pool, "vless", "127.0.0.1", 1, "alive").await;
+    let unknown = seed_proxy(&pool, "vless", "127.0.0.1", 2, "unknown").await;
+    let now = fumox_core::models::now_ts();
+    for id in [settled, unknown] {
+        sqlx::query("INSERT INTO probe_requests (proxy_id, requested_at) VALUES (?, ?)")
+            .bind(id)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let (_cfg_dir, config) = test_config_with_dir(2, "127.0.0.1:1");
+    let ctx = Arc::new(
+        Context::new(config, pool.clone())
+            .await
+            .expect("test context"),
+    );
+
+    // The helper removes only the settled row and leaves the unknown one.
+    purge_settled_queue_batch(&ctx).await;
+    let queued: Vec<i64> =
+        sqlx::query_scalar("SELECT proxy_id FROM probe_requests ORDER BY proxy_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, vec![unknown]);
+
+    // A full cycle also invokes the purge before any lane runs.
+    sqlx::query("INSERT INTO probe_requests (proxy_id, requested_at) VALUES (?, ?)")
+        .bind(settled)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    run_cycle(ctx).await.unwrap();
+    let settled_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM probe_requests WHERE proxy_id = ?")
+            .bind(settled)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(settled_left, 0, "the cycle must drop settled queue rows");
+}
+
 /// With the default policy a loopback feed target is not dialed, but the
 /// refusal is a journaled failed check (the fail ladder runs), so a
 /// blocked proxy cannot clog the queues forever.

@@ -326,7 +326,8 @@ where
                     ELSE proxies.last_t2_checked_at
                 END
            FROM stamps
-          WHERE proxies.id = stamps.id"
+          WHERE proxies.id = stamps.id
+            AND proxies.status != 'removed'"
     );
     // sqlx 0.9 SqlSafeStr: placeholder-list format! only; data is bound
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
@@ -340,12 +341,18 @@ where
 pub async fn insert(pool: &DbPool, entry: &ProbeResultEntry<'_>) -> crate::Result<()> {
     // The journal row and the recency stamp land in one transaction: an
     // insert that fails must not leave the stamp behind, and the stamp
-    // must not move the queue past an attempt that was never journaled
+    // must not move the queue past an attempt that was never journaled.
+    // The conditional INSERT closes the removal race: a check that was
+    // already in flight when reconcile retired the proxy must not leave a
+    // `probe_results` row behind a terminal `removed` status.
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO probe_results
             (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
-         VALUES (?, ?, ?, ?, ?, ?)",
+         SELECT ?, ?, ?, ?, ?, ?
+         WHERE NOT EXISTS (
+             SELECT 1 FROM proxies WHERE id = ? AND status = 'removed'
+         )",
     )
     .bind(entry.proxy_id)
     .bind(entry.checked_at)
@@ -353,6 +360,7 @@ pub async fn insert(pool: &DbPool, entry: &ProbeResultEntry<'_>) -> crate::Resul
     .bind(entry.latency_ms)
     .bind(entry.error)
     .bind(entry.probe_kind)
+    .bind(entry.proxy_id)
     .execute(&mut *tx)
     .await?;
     stamp_last_t2_checked(&mut *tx, std::slice::from_ref(entry)).await?;
@@ -367,16 +375,27 @@ const JOURNAL_CHUNK: usize = 100;
 
 /// Insert a batch of journal rows in one statement per chunk: the rows
 /// land together or not at all, and the recency stamp goes into the same
-/// transaction as the inserts.
+/// transaction as the inserts. Rows of proxies that are already `removed`
+/// are filtered out by the conditional INSERT, so a batch that raced with
+/// reconcile retirement cannot leave post-removal journal rows behind.
 pub async fn insert_many(pool: &DbPool, entries: &[ProbeResultEntry<'_>]) -> crate::Result<u64> {
     let mut written = 0u64;
     let mut tx = pool.begin().await?;
     for chunk in entries.chunks(JOURNAL_CHUNK) {
         let placeholders = vec!["(?, ?, ?, ?, ?, ?)"; chunk.len()].join(", ");
         let sql = format!(
-            "INSERT INTO probe_results
-                (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
-             VALUES {placeholders}"
+            "WITH batch(proxy_id, checked_at, ok, latency_ms, error, probe_kind) AS (
+                 VALUES {placeholders}
+             )
+             INSERT INTO probe_results
+                 (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
+             SELECT proxy_id, checked_at, ok, latency_ms, error, probe_kind
+             FROM batch
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM proxies
+                 WHERE proxies.id = batch.proxy_id
+                   AND proxies.status = 'removed'
+             )"
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for entry in chunk {
@@ -714,6 +733,32 @@ pub async fn purge_settled_checks(pool: &DbPool) -> crate::Result<u64> {
     Ok(affected)
 }
 
+/// Bounded variant of [`purge_settled_checks`] for the probe cycle: one
+/// statement removes at most `limit` settled requests, so a large queue
+/// drains over several cycles without holding the write lock for a long
+/// time. The probe cycle calls this every minute; the daily retention
+/// sweep still owns the unbounded sweep as a backstop.
+pub async fn purge_settled_checks_batch(pool: &DbPool, limit: i64) -> crate::Result<u64> {
+    if limit <= 0 {
+        return Ok(0);
+    }
+    let affected = sqlx::query(
+        "DELETE FROM probe_requests
+         WHERE proxy_id IN (
+             SELECT q.proxy_id FROM probe_requests q
+             JOIN proxies p ON p.id = q.proxy_id
+             WHERE p.status != 'unknown'
+             ORDER BY q.proxy_id
+             LIMIT ?
+         )",
+    )
+    .bind(limit)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected)
+}
+
 /// Drop queue entries older than the cutoff (retention for the case when
 /// the probe is offline for a long time).
 pub async fn purge_requests_before(pool: &DbPool, cutoff: i64) -> crate::Result<u64> {
@@ -796,6 +841,120 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count, 1);
+    }
+
+    /// The conditional journal write skips a proxy already in `removed`:
+    /// a check that raced with reconcile retirement must leave neither a
+    /// post-removal journal row nor a moved T2 recency stamp. The batch
+    /// path filters the same way and still writes the live rows.
+    #[tokio::test]
+    async fn journal_skips_removed_proxies_and_stamps_only_live_rows() {
+        let (_dir, pool) = temp_pool().await;
+        let live = insert_proxy(&pool, "fp-live", "vless", "alive", true).await;
+        let removed = insert_proxy(&pool, "fp-removed", "vless", "removed", true).await;
+
+        insert(
+            &pool,
+            &ProbeResultEntry {
+                proxy_id: removed,
+                checked_at: 100,
+                ok: true,
+                latency_ms: Some(42),
+                error: None,
+                probe_kind: T2_KIND,
+            },
+        )
+        .await
+        .unwrap();
+        let (rows, stamp): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM probe_results WHERE proxy_id = ?), last_t2_checked_at
+             FROM proxies WHERE id = ?",
+        )
+        .bind(removed)
+        .bind(removed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "a removed proxy must not gain a journal row");
+        assert_eq!(stamp, None, "its T2 recency stamp must not move");
+
+        let written = insert_many(
+            &pool,
+            &[
+                ProbeResultEntry {
+                    proxy_id: removed,
+                    checked_at: 200,
+                    ok: false,
+                    latency_ms: None,
+                    error: Some("late"),
+                    probe_kind: T2_KIND,
+                },
+                ProbeResultEntry {
+                    proxy_id: live,
+                    checked_at: 300,
+                    ok: true,
+                    latency_ms: Some(9),
+                    error: None,
+                    probe_kind: T2_KIND,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, 1, "only the live row is inserted");
+        let (removed_rows, live_rows, removed_stamp, live_stamp): (
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT
+                 (SELECT COUNT(*) FROM probe_results WHERE proxy_id = ?),
+                 (SELECT COUNT(*) FROM probe_results WHERE proxy_id = ?),
+                 (SELECT last_t2_checked_at FROM proxies WHERE id = ?),
+                 (SELECT last_t2_checked_at FROM proxies WHERE id = ?)",
+        )
+        .bind(removed)
+        .bind(live)
+        .bind(removed)
+        .bind(live)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(removed_rows, 0);
+        assert_eq!(live_rows, 1);
+        assert_eq!(removed_stamp, None);
+        assert_eq!(live_stamp, Some(300));
+    }
+
+    /// The bounded settled-queue purge removes only rows of proxies that
+    /// already left `unknown`, one batch at a time; the `unknown` request
+    /// survives.
+    #[tokio::test]
+    async fn settled_queue_purge_batch_is_bounded_and_spares_unknown() {
+        let (_dir, pool) = temp_pool().await;
+        let unknown = insert_proxy(&pool, "fp-q-unknown", "vless", "unknown", true).await;
+        let removed = insert_proxy(&pool, "fp-q-removed", "vless", "removed", true).await;
+        let quarantine = insert_proxy(&pool, "fp-q-quarantine", "vless", "quarantine", true).await;
+        for (id, at) in [(unknown, 1_i64), (removed, 2_i64), (quarantine, 3_i64)] {
+            sqlx::query("INSERT INTO probe_requests (proxy_id, requested_at) VALUES (?, ?)")
+                .bind(id)
+                .bind(at)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(purge_settled_checks_batch(&pool, 1).await.unwrap(), 1);
+        assert_eq!(purge_settled_checks_batch(&pool, 1).await.unwrap(), 1);
+        assert_eq!(purge_settled_checks_batch(&pool, 1).await.unwrap(), 0);
+
+        let left: Vec<i64> =
+            sqlx::query_scalar("SELECT proxy_id FROM probe_requests ORDER BY proxy_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(left, vec![unknown], "only the unknown request remains");
     }
 
     /// The retention purge runs in bounded batches, so a journal larger

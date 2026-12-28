@@ -9860,3 +9860,226 @@ async fn mut_triage_typed_accessors_return_non_default_live_config_values() {
     assert_eq!(state.log(), log);
     assert_eq!(state.network(), network);
 }
+
+/// The diagnostics page and its JSON twin report the anomalies the
+/// database analysis turned up: unchecked removed rows, post-removal
+/// journal writes, settled queue entries and the refused `t2_unverified`
+/// flood. Both views share one builder, so the pinned numbers match.
+#[tokio::test]
+async fn diagnostics_page_and_json_report_seeded_anomalies() {
+    let (_dir, state) = test_state(1000).await;
+    let now = fumox_core::models::now_ts();
+
+    // Removed without any probe journal row, updated at creation only.
+    let unchecked = insert_proxy(
+        &state.pool,
+        "diag-unchecked",
+        "vless",
+        "unchecked",
+        "removed",
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE proxies SET removed_at = 50, updated_at = 1 WHERE id = ?")
+        .bind(unchecked)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // Removed proxy with a result written after the removal and a settled
+    // queue row that the probe still has to drop.
+    let raced = insert_proxy(&state.pool, "diag-raced", "vless", "raced", "removed")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE proxies SET removed_at = ?, updated_at = 1 WHERE id = ?")
+        .bind(now - 100)
+        .bind(raced)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
+         VALUES (?, ?, 1, 10, NULL, 'tcp')",
+    )
+    .bind(raced)
+    .bind(now - 10)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO probe_requests (proxy_id, requested_at) VALUES (?, ?)")
+        .bind(raced)
+        .bind(now - 20)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // A refused T2 check from the last 24 h: the check must flag it.
+    let refused = insert_proxy(&state.pool, "diag-refused", "vless", "refused", "alive")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO probe_results (proxy_id, checked_at, ok, latency_ms, error, probe_kind)
+         VALUES (?, ?, 0, NULL, 'meow-rs refused the proxy: 404 Not Found', 't2_unverified')",
+    )
+    .bind(refused)
+    .bind(now - 60)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let app = router(state);
+    let cookie = login(&app).await;
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/admin/diagnostics", "", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_text(response).await;
+    assert!(html.contains("/admin/diagnostics.json"));
+    assert!(html.contains("diagnostics.json"));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/admin/diagnostics.json", "", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json; charset=utf-8"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&body_text(response).await).expect("diagnostics JSON");
+    assert_eq!(report["status"], "error");
+    assert_eq!(report["removed"]["without_probe"], 1);
+    assert_eq!(report["removed"]["results_after_removal"], 1);
+    assert_eq!(report["removed"]["results_after_removal_24h"], 1);
+    assert_eq!(report["removed"]["updated_after_removal"], 0);
+    assert_eq!(report["queue"]["total"], 1);
+    assert_eq!(report["queue"]["settled"], 1);
+    assert_eq!(report["queue"]["unknown"], 0);
+    assert_eq!(report["probe_results"]["t2_unverified_24h"], 1);
+    assert_eq!(report["probe_results"]["t2_unverified_refused_24h"], 1);
+    assert_eq!(
+        report["probe_results"]["top_t2_unverified_errors_24h"][0]["name"],
+        "meow-rs refused the proxy: 404 Not Found"
+    );
+    let ids: Vec<&str> = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| check["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"removed_without_probe"));
+    assert!(ids.contains(&"results_after_removed_24h"));
+    assert!(ids.contains(&"settled_probe_requests"));
+    assert!(ids.contains(&"t2_unverified_refused_24h"));
+    let removed_check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "removed_without_probe")
+        .unwrap();
+    assert_eq!(removed_check["status"], "error");
+    assert_eq!(removed_check["value"], 1);
+}
+
+/// The JSON scrape is read-only and accepts the admin token as a Bearer
+/// header, while the HTML panel keeps its cookie-only redirect flow and
+/// other admin routes do not accept the Bearer header.
+#[tokio::test]
+async fn diagnostics_json_bearer_auth_is_scoped_to_the_scrape() {
+    let (_dir, state) = test_state(1000).await;
+    let app = router(state);
+
+    // No credentials: JSON endpoint answers 401 JSON, not a login redirect.
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/admin/diagnostics.json", "", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer"
+    );
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+    let body = body_text(response).await;
+    assert!(body.contains("unauthorized"));
+
+    // Wrong token: same 401.
+    let mut wrong = request("GET", "/admin/diagnostics.json", "", None);
+    wrong
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer wrong-token".parse().unwrap());
+    let response = app.clone().oneshot(wrong).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Correct token: 200 JSON and an `ok` report on an empty database.
+    let mut good = request("GET", "/admin/diagnostics.json", "", None);
+    good.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {TOKEN}").parse().unwrap(),
+    );
+    let response = app.clone().oneshot(good).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let report: serde_json::Value =
+        serde_json::from_str(&body_text(response).await).expect("diagnostics JSON");
+    assert_eq!(report["status"], "ok");
+
+    // The HTML page still redirects to login, never accepts the Bearer token.
+    let mut html_bearer = request("GET", "/admin/diagnostics", "", None);
+    html_bearer.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {TOKEN}").parse().unwrap(),
+    );
+    let response = app.clone().oneshot(html_bearer).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers().get(header::LOCATION).unwrap(),
+        "/admin/login"
+    );
+
+    // Other admin routes do not accept the Bearer token either.
+    let mut other = request("GET", "/admin", "", None);
+    other.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {TOKEN}").parse().unwrap(),
+    );
+    let response = app.clone().oneshot(other).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers().get(header::LOCATION).unwrap(),
+        "/admin/login"
+    );
+}
+
+/// A placeholder admin token must not open the JSON scrape via Bearer,
+/// mirroring the session-login rule.
+#[tokio::test]
+async fn diagnostics_json_rejects_the_placeholder_bearer_token() {
+    let mut admin = admin_config(1000);
+    admin.token = fumox_core::config::PLACEHOLDER_ADMIN_TOKEN.to_string();
+    let (_dir, state) = test_state_with_admin(admin).await;
+    let app = router(state);
+
+    let mut req = request("GET", "/admin/diagnostics.json", "", None);
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fumox_core::config::PLACEHOLDER_ADMIN_TOKEN)
+            .parse()
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

@@ -1,0 +1,340 @@
+{% extends "base.html" %}
+
+{% block title %}{{ self.t("nav.diagnostics") }}{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <h1>{{ self.t("nav.diagnostics") }}</h1>
+  <a class="btn small" href="/admin/diagnostics.json">{{ self.t("diag.json_api") }}</a>
+</div>
+
+<div class="flash {{ self.status_class() }}" role="status">
+  <div class="flash-title">{{ self.status_title() }}</div>
+  <div class="muted small">{{ self.t("diag.intro") }} · {{ self.t("diag.updated") }} {{ self.ts(&report.generated_at) | safe }}</div>
+</div>
+
+<div class="panel">
+  <h2>{{ self.t("diag.checks_title") }}</h2>
+  <div class="table-scroll">
+    <table class="data diag-checks">
+      <thead>
+        <tr>
+          <th>{{ self.t("common.status") }}</th>
+          <th>{{ self.t("diag.check") }}</th>
+          <th>{{ self.t("diag.value") }}</th>
+          <th>{{ self.t("diag.limit") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for check in report.checks %}
+        <tr>
+          <td><span class="badge {{ self.level_badge_class(check.status) }}">{{ self.level_label(check.status) }}</span></td>
+          <td>{{ self.check_label(check.id) }}</td>
+          <td class="num"><span class="diag-cell-label">{{ self.t("diag.value") }}</span>{{ check.value }}</td>
+          <td class="num">
+            <span class="diag-cell-label">{{ self.t("diag.limit") }}</span>{% match check.limit %}
+              {% when Some with (limit) %}{{ limit }}
+              {% when None %}-{% endmatch %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="grid cols-2 diag-grid">
+  <div class="panel">
+    <h2>{{ self.t("diag.proxies_title") }}</h2>
+    <table class="kv">
+      <tbody>
+        <tr>
+          <th>{{ self.t("diag.proxies_total") }}</th>
+          <td>{{ report.proxies.total }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.retire_pending") }}</th>
+          <td>{{ report.proxies.retire_pending }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <h3>{{ self.t("diag.by_status") }}</h3>
+    <table class="data">
+      <thead>
+        <tr>
+          <th>{{ self.t("common.status") }}</th>
+          <th>{{ self.t("diag.value") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in report.proxies.by_status %}
+        <tr>
+          <td><span class="badge {{ row.name }}">{{ self.status_label(&row.name) }}</span></td>
+          <td class="num">{{ row.count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>{{ self.t("diag.removed_title") }}</h2>
+    <table class="kv">
+      <tbody>
+        <tr>
+          <th>{{ self.t("common.total") }}</th>
+          <td>{{ report.removed.total }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.removed_without_probe") }}</th>
+          <td>{{ report.removed.without_probe }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.removed_with_links") }}</th>
+          <td>{{ report.removed.with_links }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.removed_links") }}</th>
+          <td>{{ report.removed.links }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.removed_updated_after") }}</th>
+          <td>{{ report.removed.updated_after_removal }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.removed_results_after") }}</th>
+          <td>{{ report.removed.results_after_removal }} / {{ report.removed.results_after_removal_24h }}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="grid cols-2 diag-grid">
+  <div class="panel">
+    <h2>{{ self.t("diag.quarantine_title") }}</h2>
+    <table class="kv">
+      <tbody>
+        <tr>
+          <th>{{ self.t("diag.quarantine_count") }}</th>
+          <td>{{ report.quarantine.count }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.quarantine_limits") }}</th>
+          <td>{{ self.quarantine_limits_text() }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.quarantine_due") }}</th>
+          <td>{{ report.quarantine.due_now }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.quarantine_ladder") }}</th>
+          <td>{{ report.quarantine.ladder_advanced }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.quarantine_oldest") }}</th>
+          <td>{{ self.opt_ts(&report.quarantine.oldest_quarantined_at) | safe }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.quarantine_oldest_age") }}</th>
+          <td>{{ self.age_text(&report.quarantine.oldest_age_secs) }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.quarantine_window") }}</th>
+          <td>{{ report.config.second_chance_min_hours }} + {{ report.config.second_chance_spread_hours }} h</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>{{ self.t("diag.queue_title") }}</h2>
+    <table class="kv">
+      <tbody>
+        <tr>
+          <th>{{ self.t("diag.queue_total") }}</th>
+          <td>{{ report.queue.total }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.queue_settled") }}</th>
+          <td>{{ report.queue.settled }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.queue_unknown") }}</th>
+          <td>{{ report.queue.unknown }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.queue_oldest") }}</th>
+          <td>{{ self.opt_ts(&report.queue.oldest_requested_at) | safe }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <h3>{{ self.t("diag.queue_by_status") }}</h3>
+    <table class="data">
+      <thead>
+        <tr>
+          <th>{{ self.t("common.status") }}</th>
+          <th>{{ self.t("diag.value") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in report.queue.by_status %}
+        <tr>
+          <td><span class="badge {{ row.name }}">{{ self.status_label(&row.name) }}</span></td>
+          <td class="num">{{ row.count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>{{ self.t("diag.probe_results_title") }}</h2>
+  <div class="table-scroll">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>{{ self.t("diag.probe_kind") }}</th>
+          <th>{{ self.t("diag.probe_total") }}</th>
+          <th>{{ self.t("diag.probe_24h") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in report.probe_results.by_kind %}
+        <tr>
+          <td>{{ self.kind_label(&row.kind) }}</td>
+          <td class="num">{{ row.total }}</td>
+          <td class="num">{{ row.last_24h }}</td>
+        </tr>
+        {% endfor %}
+        <tr>
+          <th>{{ self.t("common.total") }}</th>
+          <td class="num">{{ report.probe_results.total }}</td>
+          <td class="num">-</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>{{ self.t("diag.t2_unverified_title") }}</h3>
+  <table class="kv">
+    <tbody>
+      <tr>
+        <th>{{ self.t("diag.t2_unverified_total") }}</th>
+        <td>{{ report.probe_results.t2_unverified_total }}</td>
+      </tr>
+      <tr>
+        <th>{{ self.t("diag.t2_unverified_24h") }}</th>
+        <td>{{ report.probe_results.t2_unverified_24h }}</td>
+      </tr>
+      <tr>
+        <th>{{ self.t("diag.t2_unverified_refused_total") }}</th>
+        <td>{{ report.probe_results.t2_unverified_refused_total }}</td>
+      </tr>
+      <tr>
+        <th>{{ self.t("diag.t2_unverified_refused_24h") }}</th>
+        <td>{{ report.probe_results.t2_unverified_refused_24h }}</td>
+      </tr>
+    </tbody>
+  </table>
+  {% if !report.probe_results.top_t2_unverified_errors_24h.is_empty() %}
+  <h3>{{ self.t("diag.t2_unverified_top_errors") }}</h3>
+  <div class="table-scroll">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>{{ self.t("common.error") }}</th>
+          <th>{{ self.t("diag.value") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in report.probe_results.top_t2_unverified_errors_24h %}
+        <tr>
+          <td class="small">{{ row.name }}</td>
+          <td class="num">{{ row.count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<div class="grid cols-2 diag-grid">
+  <div class="panel">
+    <h2>{{ self.t("diag.database_title") }}</h2>
+    <table class="kv">
+      <tbody>
+        <tr>
+          <th>{{ self.t("diag.db_size") }}</th>
+          <td>{{ self.size_text(&report.database.size_bytes) }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.db_freelist") }}</th>
+          <td>{{ self.size_text(&report.database.freelist_bytes) }} ({{ report.database.freelist_percent }}%)</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.db_pages") }}</th>
+          <td>{{ report.database.page_count }} / {{ report.database.page_size }} B</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>{{ self.t("diag.config_title") }}</h2>
+    <table class="kv">
+      <tbody>
+        <tr>
+          <th>{{ self.t("diag.config_probe") }}</th>
+          <td>{{ report.config.sample_size }} / {{ report.config.fail_limit }} / {{ report.config.cycle_interval_secs }} s</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.config_quarantine_multiple") }}</th>
+          <td>{{ report.config.quarantine_overflow_multiple }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.config_retention") }}</th>
+          <td>{{ report.config.probe_results_days }} / {{ report.config.fetch_log_days }} / {{ report.config.removed_proxies_days }}</td>
+        </tr>
+        <tr>
+          <th>{{ self.t("diag.config_queue") }}</th>
+          <td>{{ report.config.queue_stale_days }} / {{ report.config.retention_interval_secs }} s</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>{{ self.t("diag.meta_title") }}</h2>
+  <table class="kv">
+    <tbody>
+      <tr>
+        <th>{{ self.t("diag.meta_heartbeat") }}</th>
+        <td>{{ self.age_text(&report.meta.heartbeat_age_secs) }}</td>
+      </tr>
+      <tr>
+        <th>{{ self.t("diag.meta_rotation") }}</th>
+        <td>
+          <span class="badge {{ self.last_rotation_badge_class() }}">{{ self.last_rotation_text() }}</span>
+          {{ self.age_text(&report.meta.last_rotation_age_secs) }}
+          {% match report.meta.last_rotation_error %}
+            {% when Some with (error) %}<div class="muted small">{{ error }}</div>
+            {% when None %}{% endmatch %}
+        </td>
+      </tr>
+      <tr>
+        <th>{{ self.t("diag.meta_server_retention") }}</th>
+        <td>
+          <span class="badge {{ self.server_retention_badge_class() }}">{{ self.server_retention_text() }}</span>
+          {{ self.age_text(&report.meta.server_retention_age_secs) }}
+          {% match report.meta.server_retention_error %}
+            {% when Some with (error) %}<div class="muted small">{{ error }}</div>
+            {% when None %}{% endmatch %}
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+{% endblock %}

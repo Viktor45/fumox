@@ -3,6 +3,7 @@
 //! cross-table aggregates are the remaining admin-specific reads, and
 //! shared mutations also go through `fumox_core::repo`.
 
+mod diagnostics;
 mod import_export;
 mod logs;
 mod pipeline;
@@ -12,6 +13,7 @@ mod proxies;
 mod settings;
 mod sources;
 
+pub use diagnostics::*;
 pub use import_export::*;
 pub use logs::*;
 pub use pipeline::*;

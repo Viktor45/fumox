@@ -52,6 +52,23 @@ const MEOW_BLIP_THRESHOLD: usize = 3;
 /// (see [`run_tunnel_reload`]).
 const MEOW_ABORT_REASON: &str = "meow-rs became unavailable mid-batch";
 
+/// How many settled `probe_requests` rows one cycle drops: bounded so a
+/// large backlog drains over a few cycles instead of holding the write
+/// lock for a long time; the daily retention sweep stays the backstop.
+const SETTLED_QUEUE_PURGE_BATCH: i64 = 500;
+
+/// Drop a bounded batch of priority-queue rows whose proxy has already
+/// left `unknown` (checked by the random lane, quarantined or removed).
+/// The queue selector only reads `unknown`, so these entries are dead
+/// weight that used to linger until the daily retention sweep.
+async fn purge_settled_queue_batch(ctx: &Context) {
+    match probe_repo::purge_settled_checks_batch(&ctx.pool, SETTLED_QUEUE_PURGE_BATCH).await {
+        Ok(0) => {}
+        Ok(deleted) => tracing::debug!(deleted, "dropped settled probe_requests"),
+        Err(error) => tracing::warn!(%error, "probe_requests cleanup failed"),
+    }
+}
+
 /// Per-batch decision state shared across the parallel tunnel tasks. Every
 /// outcome first runs the per-request retry; what survives it is a
 /// confirmed engine-unavailable event. At `MEOW_ABORT_THRESHOLD` events
@@ -638,6 +655,9 @@ async fn run_cycle(ctx: Arc<Context>) -> anyhow::Result<()> {
     let started = tokio::time::Instant::now();
     let cycle = Arc::new(Cycle::new(&ctx.config));
     let now = now_ts();
+    // Keep the queue depth honest: settled entries for proxies that
+    // already left `unknown` used to wait for the daily retention sweep
+    purge_settled_queue_batch(&ctx).await;
     // The queue depth before the cycle: a queue that does not drain is
     // invisible in the counters below (quota checked, queue grew anyway)
     let queue_before = probe_repo::queue_depth(&ctx.pool).await.unwrap_or(0);

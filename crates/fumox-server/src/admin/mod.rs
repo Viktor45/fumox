@@ -668,6 +668,8 @@ fn admin_content_routes() -> axum::Router<AdminState> {
     use axum::routing::{get, post};
 
     axum::Router::new()
+        .route("/diagnostics", get(handlers::diagnostics_overview))
+        .route("/diagnostics.json", get(handlers::diagnostics_json))
         .route("/logs/fetch", get(handlers::fetch_logs))
         .route("/probe", get(handlers::probe_overview))
         .route("/settings", get(handlers::settings_overview))

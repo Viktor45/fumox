@@ -452,14 +452,44 @@ pub async fn rate_limit(
     response
 }
 
+/// Whether a request carries the configured admin token in the
+/// `Authorization: Bearer …` header. The diagnostics JSON scrape uses this
+/// for read-only external monitoring; the regular panel stays cookie-only.
+fn diagnostics_bearer_authorized(state: &AdminState, headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(provided) = raw.strip_prefix("Bearer ").map(str::trim) else {
+        return false;
+    };
+    let admin = state.admin();
+    !admin.token.is_empty() && !admin.uses_placeholder_token() && ct_eq(provided, &admin.token)
+}
+
+/// The path suffix of the read-only diagnostics JSON endpoint. Axum's
+/// nested router may strip `/admin` from the URI a middleware sees, so the
+/// check deliberately matches the suffix instead of the full path.
+fn is_diagnostics_json_path(req: &Request) -> bool {
+    req.uri().path().ends_with("/diagnostics.json")
+}
+
 /// Authentication gate for `/admin/*` (except login/static). Browsers are
 /// redirected; HTMX requests get an `HX-Redirect` so the whole page
-/// transitions to the login screen.
+/// transitions to the login screen. The read-only diagnostics JSON also
+/// accepts `Authorization: Bearer <admin token>` and answers 401 JSON
+/// instead of the login redirect when unauthenticated.
 ///
 /// The session key is derived from the *live* admin token, so a token
 /// rotated through the settings screen changes the effective key at once
 /// and every cookie minted under the old one stops verifying.
 pub async fn require_auth(State(state): State<AdminState>, req: Request, next: Next) -> Response {
+    let diagnostics_json = is_diagnostics_json_path(&req);
+    if diagnostics_json && diagnostics_bearer_authorized(&state, req.headers()) {
+        return next.run(req).await;
+    }
     // The epoch read is a database round trip: make it only for a request
     // that carries a session cookie to verify, the same order
     // `login_submit` follows. A request without the cookie has no session
@@ -487,6 +517,17 @@ pub async fn require_auth(State(state): State<AdminState>, req: Request, next: N
     };
     if authenticated {
         return next.run(req).await;
+    }
+    if diagnostics_json {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (header::WWW_AUTHENTICATE, "Bearer"),
+            ],
+            r#"{"error":"unauthorized"}"#,
+        )
+            .into_response();
     }
     if req.headers().get("HX-Request").is_some() {
         return (StatusCode::UNAUTHORIZED, [("HX-Redirect", "/admin/login")]).into_response();
